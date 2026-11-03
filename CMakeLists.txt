@@ -1,0 +1,30 @@
+# CMake is only used to build spool's own tests and examples.
+# Users of the library just copy spool.h into their project.
+cmake_minimum_required(VERSION 3.16)
+project(spool C)
+
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+option(SPOOL_BUILD_EXAMPLES "Build the example programs" ON)
+
+if(MSVC)
+    set(SPOOL_WARNINGS /W4 /WX /utf-8 /D_CRT_SECURE_NO_WARNINGS)
+else()
+    set(SPOOL_WARNINGS -Wall -Wextra -pedantic -Werror)
+endif()
+
+enable_testing()
+
+# spool_test(<name> [libs...]) builds tests/<name>.c and registers it with CTest.
+function(spool_test name)
+    add_executable(${name} tests/${name}.c)
+    target_compile_options(${name} PRIVATE ${SPOOL_WARNINGS})
+    if(ARGN)
+        target_link_libraries(${name} PRIVATE ${ARGN})
+    endif()
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+spool_test(test_smoke)
