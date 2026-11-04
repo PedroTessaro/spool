@@ -28,3 +28,4 @@ function(spool_test name)
 endfunction()
 
 spool_test(test_smoke)
+spool_test(test_utf8)
