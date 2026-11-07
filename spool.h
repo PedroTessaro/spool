@@ -131,6 +131,68 @@ static inline spool_style spool__mkstyle(void) {
 #define SPOOL_BRIGHT_CYAN    SPOOL_INDEX(14)
 #define SPOOL_BRIGHT_WHITE   SPOOL_INDEX(15)
 
+/* ---- Frames: drawing -------------------------------------------------------
+ *
+ * The screen is a grid of cells. Your view function draws into a spool_frame;
+ * spool then compares it with the previous frame and sends only what changed.
+ * Coordinates are (x = column, y = row), starting at (0, 0) in the top-left
+ * corner of the frame. Anything drawn outside the frame is clipped. */
+
+/* One screen cell. A wide character (CJK, emoji) uses two cells: the first
+ * has width 2, the second is a "continuation" with width 0 and empty text. */
+typedef struct {
+    char text[16];      /* UTF-8: one character plus any combining marks */
+    uint8_t width;      /* 1, 2, or 0 for a continuation cell */
+    spool_style style;
+} spool_cell;
+
+typedef struct {
+    int x, y, w, h;
+} spool_rect;
+
+typedef struct spool__grid spool__grid;
+
+/* A drawable area: a clipping rectangle over the screen grid. Frames are
+ * small values; copy them freely. */
+typedef struct {
+    spool__grid *grid;
+    spool_rect clip; /* absolute position on the grid */
+} spool_frame;
+
+/* The frame's own area: always {0, 0, width, height}. */
+spool_rect spool_frame_rect(const spool_frame *f);
+
+/* r shrunk by n on every side (width/height never below zero). */
+spool_rect spool_rect_inset(spool_rect r, int n);
+
+/* A frame for the area r inside f (r relative to f, clipped to f). Drawing
+ * into the result can never touch anything outside r. */
+spool_frame spool_frame_sub(const spool_frame *f, spool_rect r);
+
+/* Draws UTF-8 text at (x, y) and returns how many columns the last line
+ * advanced. '\n' continues on the next row at the starting x; other control
+ * characters (including ESC) are dropped, so text can never inject terminal
+ * escape sequences. */
+int spool_print(spool_frame *f, int x, int y, const char *text);
+int spool_print_styled(spool_frame *f, int x, int y, spool_style s, const char *text);
+
+/* Like spool_print with printf formatting (output truncated at 1023 bytes). */
+int spool_printf(spool_frame *f, int x, int y, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 4, 5)))
+#endif
+    ;
+
+/* Fills r with blank cells in style s (handy for backgrounds). */
+void spool_fill(spool_frame *f, spool_rect r, spool_style s);
+
+/* The cell at (x, y), or NULL when outside the frame. */
+const spool_cell *spool_frame_cell(const spool_frame *f, int x, int y);
+
+/* Copies the text of row y into out (NUL-terminated, trailing spaces
+ * removed) and returns its length. Mostly useful in tests. */
+size_t spool_frame_line(const spool_frame *f, int y, char *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif
@@ -519,6 +581,239 @@ SPOOL__FN void spool__sgr(spool__buf *out, spool_style s, spool_color_mode m) {
         spool__sgr_color(out, spool__color_downgrade(s.bg, m), 1);
     }
     spool__buf_puts(out, "m");
+}
+
+/* ======================================================================== */
+/*  Grid and frames                                                         */
+/* ======================================================================== */
+
+struct spool__grid {
+    int w, h;
+    spool_cell *cells; /* w * h cells, row by row */
+};
+
+static const spool_cell spool__blank_cell = {" ", 1, {{0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}, 0}};
+
+SPOOL__FN void spool__grid_clear(spool__grid *g) {
+    int i;
+    for (i = 0; i < g->w * g->h; i++) g->cells[i] = spool__blank_cell;
+}
+
+/* Returns 0 on success, -1 when out of memory (the grid is then 0x0). */
+SPOOL__FN int spool__grid_resize(spool__grid *g, int w, int h) {
+    spool_cell *cells = NULL;
+    if (w < 0) w = 0;
+    if (h < 0) h = 0;
+    if (w > 0 && h > 0) {
+        cells = (spool_cell *)SPOOL_REALLOC(g->cells, sizeof(spool_cell) * (size_t)w * (size_t)h);
+        if (!cells) {
+            SPOOL_FREE(g->cells);
+            g->cells = NULL;
+            g->w = g->h = 0;
+            return -1;
+        }
+    } else {
+        SPOOL_FREE(g->cells);
+    }
+    g->cells = cells;
+    g->w = w;
+    g->h = h;
+    spool__grid_clear(g);
+    return 0;
+}
+
+SPOOL__FN int spool__grid_init(spool__grid *g, int w, int h) {
+    g->w = g->h = 0;
+    g->cells = NULL;
+    return spool__grid_resize(g, w, h);
+}
+
+SPOOL__FN void spool__grid_free(spool__grid *g) {
+    SPOOL_FREE(g->cells);
+    g->cells = NULL;
+    g->w = g->h = 0;
+}
+
+SPOOL__FN spool_frame spool__frame_of(spool__grid *g) {
+    spool_frame f;
+    f.grid = g;
+    f.clip.x = f.clip.y = 0;
+    f.clip.w = g->w;
+    f.clip.h = g->h;
+    return f;
+}
+
+static spool_cell *spool__cell_at(spool__grid *g, int x, int y) {
+    return &g->cells[(size_t)y * (size_t)g->w + (size_t)x];
+}
+
+spool_rect spool_frame_rect(const spool_frame *f) {
+    spool_rect r;
+    r.x = r.y = 0;
+    r.w = f->clip.w;
+    r.h = f->clip.h;
+    return r;
+}
+
+spool_rect spool_rect_inset(spool_rect r, int n) {
+    r.x += n;
+    r.y += n;
+    r.w -= 2 * n;
+    r.h -= 2 * n;
+    if (r.w < 0) r.w = 0;
+    if (r.h < 0) r.h = 0;
+    return r;
+}
+
+spool_frame spool_frame_sub(const spool_frame *f, spool_rect r) {
+    spool_frame s;
+    int x0 = f->clip.x + r.x, y0 = f->clip.y + r.y;
+    int x1 = x0 + r.w, y1 = y0 + r.h;
+    if (x0 < f->clip.x) x0 = f->clip.x;
+    if (y0 < f->clip.y) y0 = f->clip.y;
+    if (x1 > f->clip.x + f->clip.w) x1 = f->clip.x + f->clip.w;
+    if (y1 > f->clip.y + f->clip.h) y1 = f->clip.y + f->clip.h;
+    s.grid = f->grid;
+    s.clip.x = x0;
+    s.clip.y = y0;
+    s.clip.w = x1 > x0 ? x1 - x0 : 0;
+    s.clip.h = y1 > y0 ? y1 - y0 : 0;
+    return s;
+}
+
+/* Writes one character (width 1 or 2) at absolute grid position (ax, ay).
+ * A wide character is drawn as a lead cell plus a continuation cell; if we
+ * overwrite only half of an existing wide character, the other half would be
+ * an orphan that terminals draw as garbage, so it becomes a blank. */
+static void spool__put_cell(spool__grid *g, int ax, int ay, const char *bytes,
+                            size_t n, int width, spool_style style) {
+    spool_cell *c = spool__cell_at(g, ax, ay);
+    int i;
+    for (i = 0; i < width; i++) {
+        spool_cell *t = spool__cell_at(g, ax + i, ay);
+        if (t->width == 0 && ax + i > 0) {
+            /* hitting a continuation: blank its lead (to the left) */
+            spool_cell *lead = spool__cell_at(g, ax + i - 1, ay);
+            if (i == 0) { lead->width = 1; strcpy(lead->text, " "); }
+        }
+        if (t->width == 2 && ax + i + 1 < g->w) {
+            /* hitting a lead: blank its continuation (to the right) */
+            spool_cell *cont = spool__cell_at(g, ax + i + 1, ay);
+            if (i == width - 1) { cont->width = 1; strcpy(cont->text, " "); }
+        }
+    }
+    memcpy(c->text, bytes, n);
+    c->text[n] = '\0';
+    c->width = (uint8_t)width;
+    c->style = style;
+    if (width == 2) {
+        spool_cell *cont = spool__cell_at(g, ax + 1, ay);
+        cont->text[0] = '\0';
+        cont->width = 0;
+        cont->style = style;
+    }
+}
+
+static int spool__is_control(uint32_t cp) {
+    return cp < 0x20 || (cp >= 0x7F && cp < 0xA0);
+}
+
+int spool_print_styled(spool_frame *f, int x, int y, spool_style s, const char *text) {
+    const spool_rect clip = f->clip;
+    size_t len = strlen(text), i = 0;
+    int cx = x, cy = y, advanced = 0, line_full = 0;
+    int last_ax = -1, last_ay = -1; /* last cell we drew, for combining marks */
+
+    while (i < len) {
+        uint32_t cp;
+        size_t n = spool_utf8_decode(text + i, len - i, &cp);
+        const char *bytes = text + i;
+        int w;
+        i += n;
+
+        if (cp == '\n') {
+            cy++;
+            cx = x;
+            advanced = 0;
+            line_full = 0;
+            last_ax = -1;
+            continue;
+        }
+        if (spool__is_control(cp) || line_full) continue;
+
+        w = spool_char_width(cp);
+        if (w == 0) {
+            /* Combining mark: attach to the character we just drew. */
+            if (last_ax >= 0) {
+                spool_cell *c = spool__cell_at(f->grid, last_ax, last_ay);
+                size_t used = strlen(c->text);
+                if (used + n < sizeof c->text) {
+                    memcpy(c->text + used, bytes, n);
+                    c->text[used + n] = '\0';
+                }
+            }
+            continue;
+        }
+        if (cx + w > clip.w) {
+            /* Doesn't fit on this row: stop drawing until the next '\n'. */
+            line_full = 1;
+            continue;
+        }
+        if (cx >= 0 && cy >= 0 && cy < clip.h) {
+            spool__put_cell(f->grid, clip.x + cx, clip.y + cy, bytes, n, w, s);
+            last_ax = clip.x + cx;
+            last_ay = clip.y + cy;
+            advanced += w;
+        } else {
+            last_ax = -1;
+        }
+        cx += w;
+    }
+    return advanced;
+}
+
+int spool_print(spool_frame *f, int x, int y, const char *text) {
+    return spool_print_styled(f, x, y, SPOOL_STYLE_DEFAULT, text);
+}
+
+int spool_printf(spool_frame *f, int x, int y, const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    return spool_print(f, x, y, buf);
+}
+
+void spool_fill(spool_frame *f, spool_rect r, spool_style s) {
+    spool_frame area = spool_frame_sub(f, r);
+    int x, y;
+    for (y = 0; y < area.clip.h; y++)
+        for (x = 0; x < area.clip.w; x++)
+            spool__put_cell(f->grid, area.clip.x + x, area.clip.y + y, " ", 1, 1, s);
+}
+
+const spool_cell *spool_frame_cell(const spool_frame *f, int x, int y) {
+    if (x < 0 || y < 0 || x >= f->clip.w || y >= f->clip.h) return NULL;
+    return spool__cell_at(f->grid, f->clip.x + x, f->clip.y + y);
+}
+
+size_t spool_frame_line(const spool_frame *f, int y, char *out, size_t cap) {
+    size_t len = 0;
+    int x;
+    if (cap == 0) return 0;
+    out[0] = '\0';
+    if (y < 0 || y >= f->clip.h) return 0;
+    for (x = 0; x < f->clip.w; x++) {
+        const spool_cell *c = spool_frame_cell(f, x, y);
+        size_t n = strlen(c->text);
+        if (len + n >= cap) break;
+        memcpy(out + len, c->text, n);
+        len += n;
+    }
+    while (len > 0 && out[len - 1] == ' ') len--;
+    out[len] = '\0';
+    return len;
 }
 
 #ifdef _MSC_VER
