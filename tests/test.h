@@ -42,8 +42,17 @@ static int test__tests_failed = 0;
         }                                                                    \
     } while (0)
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define TEST__MAYBE_UNUSED __attribute__((unused))
+#else
+#  define TEST__MAYBE_UNUSED
+#  ifdef _MSC_VER
+#    pragma warning(disable : 4505) /* unused static function */
+#  endif
+#endif
+
 /* Prints strings with control bytes escaped so ESC sequences are readable. */
-static void test__print_escaped(const char *s) {
+TEST__MAYBE_UNUSED static void test__print_escaped(const char *s) {
     if (!s) { fputs("(null)", stderr); return; }
     fputc('"', stderr);
     for (; *s; s++) {

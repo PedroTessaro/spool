@@ -228,8 +228,9 @@ size_t spool_frame_line(const spool_frame *f, int y, char *out, size_t cap);
 #  define SPOOL__FN static
 #endif
 #ifdef _MSC_VER
-#  pragma warning(push)
-#  pragma warning(disable : 4505) /* unreferenced local function removed */
+/* C4505 ("unreferenced local function removed") is reported at the end of
+ * the translation unit, so it cannot be scoped with push/pop. */
+#  pragma warning(disable : 4505)
 #endif
 
 #define SPOOL__STR2(x) #x
@@ -816,9 +817,80 @@ size_t spool_frame_line(const spool_frame *f, int y, char *out, size_t cap) {
     return len;
 }
 
-#ifdef _MSC_VER
-#  pragma warning(pop)
-#endif
+/* ======================================================================== */
+/*  Renderer: diff two grids into escape sequences                          */
+/* ======================================================================== */
+
+static int spool__color_eq(spool_color a, spool_color b) {
+    if (a.kind != b.kind) return 0;
+    if (a.kind == SPOOL__COLOR_INDEX) return a.index == b.index;
+    if (a.kind == SPOOL__COLOR_RGB) return a.r == b.r && a.g == b.g && a.b == b.b;
+    return 1;
+}
+
+static int spool__style_eq(spool_style a, spool_style b) {
+    return a.attrs == b.attrs && spool__color_eq(a.fg, b.fg) && spool__color_eq(a.bg, b.bg);
+}
+
+static int spool__cell_eq(const spool_cell *a, const spool_cell *b) {
+    return a->width == b->width && strcmp(a->text, b->text) == 0 &&
+           spool__style_eq(a->style, b->style);
+}
+
+/* Appends to out the bytes that turn the screen showing prev into next.
+ *
+ * Only changed cells are written. We track where the terminal's cursor is:
+ * after printing a character it moves right by the character's width, so a
+ * run of changed cells needs a single "move cursor" (ESC [ row ; col H, both
+ * 1-based) at its start. Likewise the SGR style sequence is only sent when
+ * the style differs from the last one sent.
+ *
+ * Everything is wrapped in "synchronized output" (ESC [ ? 2026 h ... l):
+ * terminals that support it show the whole update at once, with no flicker;
+ * terminals that don't simply ignore it.
+ *
+ * With full (or prev == NULL, or a size change) every cell is redrawn. */
+SPOOL__FN void spool__render(const spool__grid *prev, const spool__grid *next,
+                             int full, spool__buf *out, spool_color_mode mode) {
+    int x, y, cur_x = -1, cur_y = -1, have_style = 0, started = 0;
+    spool_style last_style = SPOOL_STYLE_DEFAULT;
+
+    if (!prev || prev->w != next->w || prev->h != next->h) full = 1;
+    if (full) {
+        spool__buf_puts(out, "\x1b[?2026h\x1b[H");
+        started = 1;
+        cur_x = cur_y = 0;
+    }
+
+    for (y = 0; y < next->h; y++) {
+        for (x = 0; x < next->w; x++) {
+            const spool_cell *c = &next->cells[(size_t)y * (size_t)next->w + (size_t)x];
+            if (!full && spool__cell_eq(c, &prev->cells[(size_t)y * (size_t)prev->w + (size_t)x]))
+                continue;
+            if (c->width == 0) continue; /* continuation: drawn with its lead */
+
+            if (!started) {
+                spool__buf_puts(out, "\x1b[?2026h");
+                started = 1;
+            }
+            if (cur_x != x || cur_y != y) {
+                spool__buf_printf(out, "\x1b[%d;%dH", y + 1, x + 1);
+                cur_x = x;
+                cur_y = y;
+            }
+            if (!have_style || !spool__style_eq(c->style, last_style)) {
+                spool__sgr(out, c->style, mode);
+                last_style = c->style;
+                have_style = 1;
+            }
+            spool__buf_puts(out, c->text);
+            cur_x += c->width;
+        }
+    }
+
+    if (started) spool__buf_puts(out, "\x1b[0m\x1b[?2026l");
+}
+
 #endif /* SPOOL__IMPLEMENTED */
 #endif /* SPOOL_IMPLEMENTATION */
 
