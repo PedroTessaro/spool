@@ -29,3 +29,4 @@ endfunction()
 
 spool_test(test_smoke)
 spool_test(test_utf8)
+spool_test(test_style)

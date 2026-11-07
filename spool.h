@@ -56,6 +56,81 @@ size_t spool_utf8_encode(uint32_t cp, char out[4]);
  * characters), 1 (most characters) or 2 (CJK, fullwidth, most emoji). */
 int spool_char_width(uint32_t cp);
 
+/* ---- Colors and styles --------------------------------------------------- */
+
+/* A color is either the terminal's default, an index into the 256-color
+ * palette (0-15 are the classic ANSI colors) or a 24-bit RGB value. Colors
+ * the terminal cannot show are automatically downgraded when rendering. */
+typedef struct {
+    uint8_t kind;   /* SPOOL__COLOR_DEFAULT, SPOOL__COLOR_INDEX, SPOOL__COLOR_RGB */
+    uint8_t index;  /* palette index, when kind == SPOOL__COLOR_INDEX */
+    uint8_t r, g, b;
+} spool_color;
+
+enum { SPOOL__COLOR_DEFAULT = 0, SPOOL__COLOR_INDEX = 1, SPOOL__COLOR_RGB = 2 };
+
+/* Text attributes, combined with |. */
+enum {
+    SPOOL_BOLD = 1,
+    SPOOL_DIM = 2,
+    SPOOL_ITALIC = 4,
+    SPOOL_UNDERLINE = 8,
+    SPOOL_REVERSE = 16
+};
+
+/* How a piece of text looks: foreground, background and attributes.
+ * A zero-initialized style ({0}) is the terminal's default look. */
+typedef struct {
+    spool_color fg, bg;
+    unsigned attrs;
+} spool_style;
+
+/* How many colors the terminal supports. Detected automatically. */
+typedef enum {
+    SPOOL_COLORS_NONE, /* no colors at all (NO_COLOR, dumb terminals) */
+    SPOOL_COLORS_16,
+    SPOOL_COLORS_256,
+    SPOOL_COLORS_TRUE  /* 24-bit "truecolor" */
+} spool_color_mode;
+
+#ifdef __cplusplus
+static inline spool_color spool__mkcolor(uint8_t k, uint8_t i, uint8_t r,
+                                         uint8_t g, uint8_t b) {
+    spool_color c; c.kind = k; c.index = i; c.r = r; c.g = g; c.b = b;
+    return c;
+}
+static inline spool_style spool__mkstyle(void) {
+    spool_style s = {}; return s;
+}
+#  define SPOOL__COLOR(k, i, r, g, b) spool__mkcolor(k, i, r, g, b)
+#  define SPOOL_STYLE_DEFAULT spool__mkstyle()
+#else
+#  define SPOOL__COLOR(k, i, r, g, b) \
+    ((spool_color){(uint8_t)(k), (uint8_t)(i), (uint8_t)(r), (uint8_t)(g), (uint8_t)(b)})
+#  define SPOOL_STYLE_DEFAULT ((spool_style){{0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}, 0})
+#endif
+
+#define SPOOL_COLOR_DEFAULT SPOOL__COLOR(SPOOL__COLOR_DEFAULT, 0, 0, 0, 0)
+#define SPOOL_INDEX(n)      SPOOL__COLOR(SPOOL__COLOR_INDEX, (n), 0, 0, 0)
+#define SPOOL_RGB(r, g, b)  SPOOL__COLOR(SPOOL__COLOR_RGB, 0, (r), (g), (b))
+
+#define SPOOL_BLACK          SPOOL_INDEX(0)
+#define SPOOL_RED            SPOOL_INDEX(1)
+#define SPOOL_GREEN          SPOOL_INDEX(2)
+#define SPOOL_YELLOW         SPOOL_INDEX(3)
+#define SPOOL_BLUE           SPOOL_INDEX(4)
+#define SPOOL_MAGENTA        SPOOL_INDEX(5)
+#define SPOOL_CYAN           SPOOL_INDEX(6)
+#define SPOOL_WHITE          SPOOL_INDEX(7)
+#define SPOOL_BRIGHT_BLACK   SPOOL_INDEX(8)
+#define SPOOL_BRIGHT_RED     SPOOL_INDEX(9)
+#define SPOOL_BRIGHT_GREEN   SPOOL_INDEX(10)
+#define SPOOL_BRIGHT_YELLOW  SPOOL_INDEX(11)
+#define SPOOL_BRIGHT_BLUE    SPOOL_INDEX(12)
+#define SPOOL_BRIGHT_MAGENTA SPOOL_INDEX(13)
+#define SPOOL_BRIGHT_CYAN    SPOOL_INDEX(14)
+#define SPOOL_BRIGHT_WHITE   SPOOL_INDEX(15)
+
 #ifdef __cplusplus
 }
 #endif
@@ -80,6 +155,19 @@ int spool_char_width(uint32_t cp);
 #  define SPOOL_MALLOC(size)       malloc(size)
 #  define SPOOL_REALLOC(ptr, size) realloc(ptr, size)
 #  define SPOOL_FREE(ptr)          free(ptr)
+#endif
+
+/* Internal functions are static (they never leak out of this file) and marked
+ * "maybe unused": a program that only uses part of the API must not get
+ * unused-function warnings from code it does not call. */
+#if defined(__GNUC__) || defined(__clang__)
+#  define SPOOL__FN static __attribute__((unused))
+#else
+#  define SPOOL__FN static
+#endif
+#ifdef _MSC_VER
+#  pragma warning(push)
+#  pragma warning(disable : 4505) /* unreferenced local function removed */
 #endif
 
 #define SPOOL__STR2(x) #x
@@ -246,6 +334,196 @@ int spool_char_width(uint32_t cp) {
     return 1;
 }
 
+/* ======================================================================== */
+/*  Output buffer                                                           */
+/* ======================================================================== */
+
+/* A growable byte buffer. The renderer builds a whole frame's worth of
+ * escape sequences here and writes it with a single system call, which is
+ * much faster and avoids the terminal showing half-drawn frames. */
+typedef struct {
+    char *data;
+    size_t len, cap;
+} spool__buf;
+
+SPOOL__FN int spool__buf_reserve(spool__buf *b, size_t extra) {
+    size_t need = b->len + extra, cap;
+    char *p;
+    if (need <= b->cap) return 0;
+    cap = b->cap ? b->cap : 256;
+    while (cap < need) cap *= 2;
+    p = (char *)SPOOL_REALLOC(b->data, cap);
+    if (!p) return -1;
+    b->data = p;
+    b->cap = cap;
+    return 0;
+}
+
+SPOOL__FN void spool__buf_append(spool__buf *b, const char *s, size_t n) {
+    if (n == 0 || spool__buf_reserve(b, n) != 0) return;
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+}
+
+SPOOL__FN void spool__buf_puts(spool__buf *b, const char *s) {
+    spool__buf_append(b, s, strlen(s));
+}
+
+SPOOL__FN void spool__buf_printf(spool__buf *b, const char *fmt, ...) {
+    va_list ap, ap2;
+    int n;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    n = vsnprintf(NULL, 0, fmt, ap); /* first pass: measure */
+    if (n > 0 && spool__buf_reserve(b, (size_t)n + 1) == 0) {
+        vsnprintf(b->data + b->len, (size_t)n + 1, fmt, ap2);
+        b->len += (size_t)n;
+    }
+    va_end(ap2);
+    va_end(ap);
+}
+
+SPOOL__FN void spool__buf_free(spool__buf *b) {
+    SPOOL_FREE(b->data);
+    b->data = NULL;
+    b->len = b->cap = 0;
+}
+
+/* ======================================================================== */
+/*  Colors and styles                                                       */
+/* ======================================================================== */
+
+/* Guesses color support from the environment, following common conventions:
+ * NO_COLOR (no-color.org) disables color; COLORTERM=truecolor/24bit means
+ * 24-bit; a TERM ending in "256color" means 256 colors. Taking the values as
+ * parameters (instead of calling getenv) keeps this testable. */
+SPOOL__FN spool_color_mode spool__detect_color_mode(const char *no_color,
+                                                    const char *colorterm,
+                                                    const char *term) {
+    if (no_color && no_color[0]) return SPOOL_COLORS_NONE;
+    if (colorterm && (strcmp(colorterm, "truecolor") == 0 ||
+                      strcmp(colorterm, "24bit") == 0))
+        return SPOOL_COLORS_TRUE;
+    if (!term || !term[0]) return SPOOL_COLORS_16;
+    if (strstr(term, "256color")) return SPOOL_COLORS_256;
+    if (strcmp(term, "dumb") == 0) return SPOOL_COLORS_NONE;
+    return SPOOL_COLORS_16;
+}
+
+/* The 16 ANSI colors as xterm draws them by default. Real terminals use
+ * their own theme, so this is only used to pick the "closest" one. */
+static const uint8_t spool__ansi16[16][3] = {
+    {0, 0, 0},       {205, 0, 0},     {0, 205, 0},     {205, 205, 0},
+    {0, 0, 238},     {205, 0, 205},   {0, 205, 205},   {229, 229, 229},
+    {127, 127, 127}, {255, 0, 0},     {0, 255, 0},     {255, 255, 0},
+    {92, 92, 255},   {255, 0, 255},   {0, 255, 255},   {255, 255, 255},
+};
+
+/* The 256-color palette is: 0-15 ANSI, 16-231 a 6x6x6 RGB cube using these
+ * levels, 232-255 a gray ramp (8, 18, ..., 238). */
+static const uint8_t spool__cube_levels[6] = {0, 95, 135, 175, 215, 255};
+
+static void spool__index_to_rgb(uint8_t i, uint8_t rgb[3]) {
+    if (i < 16) {
+        memcpy(rgb, spool__ansi16[i], 3);
+    } else if (i < 232) {
+        i = (uint8_t)(i - 16);
+        rgb[0] = spool__cube_levels[i / 36];
+        rgb[1] = spool__cube_levels[(i / 6) % 6];
+        rgb[2] = spool__cube_levels[i % 6];
+    } else {
+        rgb[0] = rgb[1] = rgb[2] = (uint8_t)(8 + 10 * (i - 232));
+    }
+}
+
+static long spool__dist2(int r1, int g1, int b1, int r2, int g2, int b2) {
+    long dr = r1 - r2, dg = g1 - g2, db = b1 - b2;
+    return dr * dr + dg * dg + db * db;
+}
+
+static int spool__nearest_level(int v) {
+    int i, best = 0;
+    for (i = 1; i < 6; i++)
+        if (abs(v - spool__cube_levels[i]) < abs(v - spool__cube_levels[best]))
+            best = i;
+    return best;
+}
+
+/* Converts c into something the terminal can show in mode m. */
+SPOOL__FN spool_color spool__color_downgrade(spool_color c, spool_color_mode m) {
+    uint8_t rgb[3];
+    if (c.kind == SPOOL__COLOR_DEFAULT || m == SPOOL_COLORS_TRUE) return c;
+    if (m == SPOOL_COLORS_NONE) return SPOOL_COLOR_DEFAULT;
+
+    if (c.kind == SPOOL__COLOR_INDEX) {
+        if (c.index < 16 || m == SPOOL_COLORS_256) return c;
+        spool__index_to_rgb(c.index, rgb);
+    } else {
+        rgb[0] = c.r; rgb[1] = c.g; rgb[2] = c.b;
+    }
+
+    if (m == SPOOL_COLORS_256) {
+        /* Candidate 1: nearest point of the color cube. */
+        int ri = spool__nearest_level(rgb[0]);
+        int gi = spool__nearest_level(rgb[1]);
+        int bi = spool__nearest_level(rgb[2]);
+        long cube_d = spool__dist2(rgb[0], rgb[1], rgb[2], spool__cube_levels[ri],
+                                   spool__cube_levels[gi], spool__cube_levels[bi]);
+        /* Candidate 2: nearest gray of the ramp. */
+        int avg = (rgb[0] + rgb[1] + rgb[2]) / 3;
+        int gray = (avg - 8 + 5) / 10;
+        long gray_d;
+        if (gray < 0) gray = 0;
+        if (gray > 23) gray = 23;
+        gray_d = spool__dist2(rgb[0], rgb[1], rgb[2], 8 + 10 * gray,
+                              8 + 10 * gray, 8 + 10 * gray);
+        if (gray_d < cube_d) return SPOOL_INDEX(232 + gray);
+        return SPOOL_INDEX(16 + 36 * ri + 6 * gi + bi);
+    } else {
+        int i, best = 0;
+        long best_d = -1;
+        for (i = 0; i < 16; i++) {
+            long d = spool__dist2(rgb[0], rgb[1], rgb[2], spool__ansi16[i][0],
+                                  spool__ansi16[i][1], spool__ansi16[i][2]);
+            if (best_d < 0 || d < best_d) { best_d = d; best = i; }
+        }
+        return SPOOL_INDEX(best);
+    }
+}
+
+static void spool__sgr_color(spool__buf *out, spool_color c, int background) {
+    if (c.kind == SPOOL__COLOR_RGB) {
+        spool__buf_printf(out, ";%d;2;%d;%d;%d", background ? 48 : 38, c.r, c.g, c.b);
+    } else if (c.kind == SPOOL__COLOR_INDEX) {
+        if (c.index < 8)
+            spool__buf_printf(out, ";%d", (background ? 40 : 30) + c.index);
+        else if (c.index < 16)
+            spool__buf_printf(out, ";%d", (background ? 100 : 90) + c.index - 8);
+        else
+            spool__buf_printf(out, ";%d;5;%d", background ? 48 : 38, c.index);
+    }
+}
+
+/* Writes an SGR ("Select Graphic Rendition") sequence: ESC [ params m.
+ * It always starts with 0 (reset) so the result never depends on whatever
+ * style was active before. */
+SPOOL__FN void spool__sgr(spool__buf *out, spool_style s, spool_color_mode m) {
+    spool__buf_puts(out, "\x1b[0");
+    if (s.attrs & SPOOL_BOLD) spool__buf_puts(out, ";1");
+    if (s.attrs & SPOOL_DIM) spool__buf_puts(out, ";2");
+    if (s.attrs & SPOOL_ITALIC) spool__buf_puts(out, ";3");
+    if (s.attrs & SPOOL_UNDERLINE) spool__buf_puts(out, ";4");
+    if (s.attrs & SPOOL_REVERSE) spool__buf_puts(out, ";7");
+    if (m != SPOOL_COLORS_NONE) {
+        spool__sgr_color(out, spool__color_downgrade(s.fg, m), 0);
+        spool__sgr_color(out, spool__color_downgrade(s.bg, m), 1);
+    }
+    spool__buf_puts(out, "m");
+}
+
+#ifdef _MSC_VER
+#  pragma warning(pop)
+#endif
 #endif /* SPOOL__IMPLEMENTED */
 #endif /* SPOOL_IMPLEMENTATION */
 
