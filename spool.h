@@ -656,29 +656,44 @@ spool_rect spool_frame_rect(const spool_frame *f) {
     return r;
 }
 
+/* Clamps a long long into int range. */
+static int spool__clamp_int(long long v) {
+    if (v > 2147483647LL) return 2147483647;
+    if (v < -2147483647LL - 1) return -2147483647 - 1;
+    return (int)v;
+}
+
 spool_rect spool_rect_inset(spool_rect r, int n) {
-    r.x += n;
-    r.y += n;
-    r.w -= 2 * n;
-    r.h -= 2 * n;
-    if (r.w < 0) r.w = 0;
-    if (r.h < 0) r.h = 0;
+    long long w = (long long)r.w - 2LL * n, h = (long long)r.h - 2LL * n;
+    r.x = spool__clamp_int((long long)r.x + n);
+    r.y = spool__clamp_int((long long)r.y + n);
+    r.w = w < 0 ? 0 : spool__clamp_int(w);
+    r.h = h < 0 ? 0 : spool__clamp_int(h);
     return r;
 }
 
 spool_frame spool_frame_sub(const spool_frame *f, spool_rect r) {
     spool_frame s;
-    int x0 = f->clip.x + r.x, y0 = f->clip.y + r.y;
-    int x1 = x0 + r.w, y1 = y0 + r.h;
+    /* long long arithmetic: r comes from the user and may be anything. */
+    long long x0 = (long long)f->clip.x + r.x, y0 = (long long)f->clip.y + r.y;
+    long long x1 = x0 + (r.w > 0 ? r.w : 0), y1 = y0 + (r.h > 0 ? r.h : 0);
+    long long cx1 = (long long)f->clip.x + f->clip.w, cy1 = (long long)f->clip.y + f->clip.h;
     if (x0 < f->clip.x) x0 = f->clip.x;
     if (y0 < f->clip.y) y0 = f->clip.y;
-    if (x1 > f->clip.x + f->clip.w) x1 = f->clip.x + f->clip.w;
-    if (y1 > f->clip.y + f->clip.h) y1 = f->clip.y + f->clip.h;
+    if (x1 > cx1) x1 = cx1;
+    if (y1 > cy1) y1 = cy1;
     s.grid = f->grid;
-    s.clip.x = x0;
-    s.clip.y = y0;
-    s.clip.w = x1 > x0 ? x1 - x0 : 0;
-    s.clip.h = y1 > y0 ? y1 - y0 : 0;
+    if (x1 <= x0 || y1 <= y0) {
+        /* Empty: keep the position inside the parent, with no area. */
+        s.clip.x = f->clip.x;
+        s.clip.y = f->clip.y;
+        s.clip.w = s.clip.h = 0;
+        return s;
+    }
+    s.clip.x = (int)x0;
+    s.clip.y = (int)y0;
+    s.clip.w = (int)(x1 - x0);
+    s.clip.h = (int)(y1 - y0);
     return s;
 }
 
@@ -722,15 +737,18 @@ static int spool__is_control(uint32_t cp) {
 int spool_print_styled(spool_frame *f, int x, int y, spool_style s, const char *text) {
     const spool_rect clip = f->clip;
     size_t len = strlen(text), i = 0;
-    int cx = x, cy = y, advanced = 0, line_full = 0;
+    /* Positions are long long: x + width must not overflow even when the
+     * caller passes something like INT_MAX. */
+    long long cx = x, cy = y;
+    int advanced = 0, line_full = 0;
     int last_ax = -1, last_ay = -1; /* last cell we drew, for combining marks */
 
     while (i < len) {
         uint32_t cp;
-        size_t n = spool_utf8_decode(text + i, len - i, &cp);
-        const char *bytes = text + i;
+        char bytes[4];
+        size_t n;
         int w;
-        i += n;
+        i += spool_utf8_decode(text + i, len - i, &cp);
 
         if (cp == '\n') {
             cy++;
@@ -742,6 +760,10 @@ int spool_print_styled(spool_frame *f, int x, int y, spool_style s, const char *
         }
         if (spool__is_control(cp) || line_full) continue;
 
+        /* Store the re-encoded code point, never the caller's raw bytes:
+         * invalid input then becomes U+FFFD instead of reaching the
+         * terminal (a stray 0x9B byte is a control sequence for some). */
+        n = spool_utf8_encode(cp, bytes);
         w = spool_char_width(cp);
         if (w == 0) {
             /* Combining mark: attach to the character we just drew. */
@@ -761,9 +783,9 @@ int spool_print_styled(spool_frame *f, int x, int y, spool_style s, const char *
             continue;
         }
         if (cx >= 0 && cy >= 0 && cy < clip.h) {
-            spool__put_cell(f->grid, clip.x + cx, clip.y + cy, bytes, n, w, s);
-            last_ax = clip.x + cx;
-            last_ay = clip.y + cy;
+            last_ax = clip.x + (int)cx;
+            last_ay = clip.y + (int)cy;
+            spool__put_cell(f->grid, last_ax, last_ay, bytes, n, w, s);
             advanced += w;
         } else {
             last_ax = -1;

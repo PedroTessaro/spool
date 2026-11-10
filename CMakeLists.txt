@@ -15,12 +15,19 @@ else()
     set(SPOOL_WARNINGS -Wall -Wextra -pedantic -Werror)
 endif()
 
+# Sanitizers catch memory errors and undefined behavior while testing.
+option(SPOOL_SANITIZE "Build tests with ASan/UBSan (GCC/Clang)" ON)
+if(SPOOL_SANITIZE AND NOT MSVC AND NOT WIN32)
+    set(SPOOL_SAN_FLAGS -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+endif()
+
 enable_testing()
 
 # spool_test(<name> [libs...]) builds tests/<name>.c and registers it with CTest.
 function(spool_test name)
     add_executable(${name} tests/${name}.c)
-    target_compile_options(${name} PRIVATE ${SPOOL_WARNINGS})
+    target_compile_options(${name} PRIVATE ${SPOOL_WARNINGS} ${SPOOL_SAN_FLAGS})
+    target_link_options(${name} PRIVATE ${SPOOL_SAN_FLAGS})
     if(ARGN)
         target_link_libraries(${name} PRIVATE ${ARGN})
     endif()

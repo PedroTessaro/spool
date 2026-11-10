@@ -1,6 +1,7 @@
 #define SPOOL_IMPLEMENTATION
 #include "../spool.h"
 #include "test.h"
+#include <limits.h>
 
 static spool__grid grid;
 static spool_frame frame;
@@ -158,7 +159,36 @@ TEST(test_zero_size_frame) {
     CHECK_EQ_STR(line(f, 0), "");
 }
 
+TEST(test_invalid_utf8_replaced) {
+    /* A raw 0x9B byte is "CSI" for 8-bit terminals: it must never be
+     * copied into a cell. Invalid bytes become U+FFFD. */
+    spool_frame *f = screen(5, 1);
+    spool_print(f, 0, 0, "a\x9B" "b\xFF");
+    CHECK_EQ_STR(spool_frame_cell(f, 1, 0)->text, "\xEF\xBF\xBD");
+    CHECK_EQ_STR(spool_frame_cell(f, 3, 0)->text, "\xEF\xBF\xBD");
+}
+
+TEST(test_huge_coordinates) {
+    spool_frame *f = screen(5, 2);
+    spool_rect big = {INT_MAX, INT_MAX, INT_MAX, INT_MAX};
+    spool_rect neg = {INT_MIN, INT_MIN, INT_MAX, INT_MAX};
+    spool_frame s;
+    CHECK_EQ_INT(spool_print(f, INT_MAX, 0, "abc"), 0);
+    CHECK_EQ_INT(spool_print(f, INT_MAX - 1, INT_MAX, "abc"), 0);
+    CHECK_EQ_INT(spool_print(f, INT_MIN, INT_MIN, "abc"), 0);
+    s = spool_frame_sub(f, big);
+    CHECK_EQ_INT(spool_frame_rect(&s).w, 0);
+    s = spool_frame_sub(f, neg);
+    CHECK_EQ_INT(spool_frame_rect(&s).w, 0);
+    spool_fill(f, big, SPOOL_STYLE_DEFAULT);
+    big = spool_rect_inset(big, INT_MAX);
+    CHECK(big.w >= 0 && big.h >= 0);
+    CHECK_EQ_STR(line(f, 0), "");
+}
+
 int main(void) {
+    RUN(test_invalid_utf8_replaced);
+    RUN(test_huge_coordinates);
     RUN(test_print_basic);
     RUN(test_print_clipped_sub);
     RUN(test_sub_of_sub_intersects);
