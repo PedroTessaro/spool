@@ -193,6 +193,85 @@ const spool_cell *spool_frame_cell(const spool_frame *f, int x, int y);
  * removed) and returns its length. Mostly useful in tests. */
 size_t spool_frame_line(const spool_frame *f, int y, char *out, size_t cap);
 
+/* ---- Messages ---------------------------------------------------------------
+ *
+ * Everything that happens (a key press, a resize, a timer, the result of a
+ * command) reaches your update function as a spool_msg. Check msg.type, then
+ * read the matching field. */
+
+typedef enum {
+    SPOOL_MSG_NONE,   /* nothing (ignored input) */
+    SPOOL_MSG_INIT,   /* always the first message: return your initial command */
+    SPOOL_MSG_KEY,    /* msg.key */
+    SPOOL_MSG_RESIZE, /* msg.size */
+    SPOOL_MSG_TICK,   /* msg.tick */
+    SPOOL_MSG_USER    /* msg.user: your own messages */
+} spool_msg_type;
+
+/* Modifier keys, combined with |. */
+enum { SPOOL_MOD_SHIFT = 1, SPOOL_MOD_ALT = 2, SPOOL_MOD_CTRL = 4 };
+
+/* Special keys. Ordinary characters use their Unicode code point ('q', 0xE9),
+ * so special keys start just past the last valid code point. */
+enum {
+    SPOOL_KEY_UP = 0x110000,
+    SPOOL_KEY_DOWN,
+    SPOOL_KEY_LEFT,
+    SPOOL_KEY_RIGHT,
+    SPOOL_KEY_ENTER,
+    SPOOL_KEY_ESC,
+    SPOOL_KEY_BACKSPACE,
+    SPOOL_KEY_TAB,
+    SPOOL_KEY_HOME,
+    SPOOL_KEY_END,
+    SPOOL_KEY_PAGE_UP,
+    SPOOL_KEY_PAGE_DOWN,
+    SPOOL_KEY_INSERT,
+    SPOOL_KEY_DELETE,
+    SPOOL_KEY_F1, SPOOL_KEY_F2, SPOOL_KEY_F3, SPOOL_KEY_F4,
+    SPOOL_KEY_F5, SPOOL_KEY_F6, SPOOL_KEY_F7, SPOOL_KEY_F8,
+    SPOOL_KEY_F9, SPOOL_KEY_F10, SPOOL_KEY_F11, SPOOL_KEY_F12
+};
+
+typedef struct {
+    uint32_t code;  /* code point or SPOOL_KEY_*; Ctrl+C is 'c' + SPOOL_MOD_CTRL */
+    unsigned mods;  /* SPOOL_MOD_* */
+} spool_key;
+
+typedef struct {
+    int width, height;
+} spool_size;
+
+typedef struct {
+    int kind;          /* the kind you gave spool_tick */
+    uint64_t time_ms;  /* when it fired, in milliseconds (monotonic clock) */
+} spool_tick_msg;
+
+/* Your own message. Carry a small value inline (i or d) or a pointer.
+ * Ownership rule: once this message reaches update, ptr is yours. If it is
+ * never delivered (the program quit first), spool calls free_fn(ptr). */
+typedef struct {
+    int kind;
+    int64_t i;
+    double d;
+    void *ptr;
+    void (*free_fn)(void *ptr);
+} spool_user_data;
+
+/* A plain struct rather than a union: C99 has no anonymous unions, and this
+ * keeps the friendly msg.key.code spelling. Only the field matching type is
+ * meaningful. */
+typedef struct {
+    spool_msg_type type;
+    spool_key key;
+    spool_size size;
+    spool_tick_msg tick;
+    spool_user_data user;
+} spool_msg;
+
+/* Builds a key message (handy for tests). */
+spool_msg spool_key_msg(uint32_t code, unsigned mods);
+
 #ifdef __cplusplus
 }
 #endif
@@ -911,6 +990,199 @@ SPOOL__FN void spool__render(const spool__grid *prev, const spool__grid *next,
     }
 
     if (started) spool__buf_puts(out, "\x1b[0m\x1b[?2026l");
+}
+
+/* ======================================================================== */
+/*  Messages and input parsing                                              */
+/* ======================================================================== */
+
+spool_msg spool_key_msg(uint32_t code, unsigned mods) {
+    spool_msg m;
+    memset(&m, 0, sizeof m);
+    m.type = SPOOL_MSG_KEY;
+    m.key.code = code;
+    m.key.mods = mods;
+    return m;
+}
+
+/* Maps the number in "ESC [ n ~" to a key (0 if unknown). */
+static uint32_t spool__tilde_key(int n) {
+    switch (n) {
+    case 1: case 7: return SPOOL_KEY_HOME;
+    case 2: return SPOOL_KEY_INSERT;
+    case 3: return SPOOL_KEY_DELETE;
+    case 4: case 8: return SPOOL_KEY_END;
+    case 5: return SPOOL_KEY_PAGE_UP;
+    case 6: return SPOOL_KEY_PAGE_DOWN;
+    case 11: return SPOOL_KEY_F1;
+    case 12: return SPOOL_KEY_F2;
+    case 13: return SPOOL_KEY_F3;
+    case 14: return SPOOL_KEY_F4;
+    case 15: return SPOOL_KEY_F5;
+    case 17: return SPOOL_KEY_F6;
+    case 18: return SPOOL_KEY_F7;
+    case 19: return SPOOL_KEY_F8;
+    case 20: return SPOOL_KEY_F9;
+    case 21: return SPOOL_KEY_F10;
+    case 23: return SPOOL_KEY_F11;
+    case 24: return SPOOL_KEY_F12;
+    default: return 0;
+    }
+}
+
+/* Maps the final letter of "ESC [ ... X" or "ESC O X" to a key. */
+static uint32_t spool__letter_key(unsigned char c) {
+    switch (c) {
+    case 'A': return SPOOL_KEY_UP;
+    case 'B': return SPOOL_KEY_DOWN;
+    case 'C': return SPOOL_KEY_RIGHT;
+    case 'D': return SPOOL_KEY_LEFT;
+    case 'H': return SPOOL_KEY_HOME;
+    case 'F': return SPOOL_KEY_END;
+    case 'P': return SPOOL_KEY_F1;
+    case 'Q': return SPOOL_KEY_F2;
+    case 'R': return SPOOL_KEY_F3;
+    case 'S': return SPOOL_KEY_F4;
+    default: return 0;
+    }
+}
+
+/* Parses a CSI sequence: ESC [ <params 0x30-0x3F> <intermediates 0x20-0x2F>
+ * <final byte 0x40-0x7E>. Parameters are numbers separated by ';'. For keys,
+ * xterm sends modifiers as a second parameter equal to 1 + (shift=1 | alt=2 |
+ * ctrl=4), so ESC [ 1 ; 5 C is Ctrl+Right. */
+static size_t spool__parse_csi(const unsigned char *b, size_t len, int final,
+                               spool_msg *out) {
+    enum { MAX_PARAMS = 4 };
+    int params[MAX_PARAMS] = {0, 0, 0, 0};
+    int nparams = 0, overflow = 0;
+    size_t i = 2;
+    unsigned char fin;
+    uint32_t key = 0;
+
+    while (i < len && b[i] >= 0x30 && b[i] <= 0x3F) {
+        if (b[i] >= '0' && b[i] <= '9') {
+            if (nparams == 0) nparams = 1;
+            if (nparams <= MAX_PARAMS && params[nparams - 1] < 10000)
+                params[nparams - 1] = params[nparams - 1] * 10 + (b[i] - '0');
+        } else if (b[i] == ';') {
+            if (nparams == 0) nparams = 1;
+            nparams++;
+            if (nparams > MAX_PARAMS) overflow = 1;
+        } else {
+            overflow = 1; /* private markers like '<' '?': not keys */
+        }
+        i++;
+    }
+    while (i < len && b[i] >= 0x20 && b[i] <= 0x2F) { overflow = 1; i++; }
+    if (i >= len) {
+        if (!final) return 0; /* wait for the rest */
+        if (len == 2) {       /* just "ESC [" : Alt+[ */
+            *out = spool_key_msg('[', SPOOL_MOD_ALT);
+            return 2;
+        }
+        out->type = SPOOL_MSG_NONE;
+        return len;
+    }
+    fin = b[i];
+    if (fin < 0x40 || fin > 0x7E) {
+        /* Malformed: drop what we read, keep the unexpected byte. */
+        out->type = SPOOL_MSG_NONE;
+        return i;
+    }
+    i++;
+    if (overflow) { out->type = SPOOL_MSG_NONE; return i; }
+
+    if (fin == '~') key = spool__tilde_key(params[0]);
+    else if (fin == 'Z') { *out = spool_key_msg(SPOOL_KEY_TAB, SPOOL_MOD_SHIFT); return i; }
+    else key = spool__letter_key(fin);
+
+    if (!key) { out->type = SPOOL_MSG_NONE; return i; }
+    *out = spool_key_msg(key, nparams >= 2 && params[1] > 1 ? (unsigned)(params[1] - 1) & 7u : 0);
+    return i;
+}
+
+/* How many bytes a UTF-8 sequence starting with lead should have. */
+static size_t spool__utf8_need(unsigned char lead) {
+    if (lead < 0x80) return 1;
+    if ((lead & 0xE0) == 0xC0) return 2;
+    if ((lead & 0xF0) == 0xE0) return 3;
+    if ((lead & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+/* Turns raw terminal input into one message. Returns how many bytes were
+ * used, or 0 when the bytes so far are an incomplete sequence and more may
+ * still arrive (only when final == 0).
+ *
+ * The tricky part is ESC (0x1B): it is the Escape key AND the first byte of
+ * every special-key sequence. Terminals send a whole sequence at once, so if
+ * ESC arrives alone and nothing follows within a short time, the caller calls
+ * again with final = 1 and we report the Escape key. */
+SPOOL__FN size_t spool__parse_input(const char *buf, size_t len, int final,
+                                    spool_msg *out) {
+    const unsigned char *b = (const unsigned char *)buf;
+    unsigned char c;
+
+    memset(out, 0, sizeof *out);
+    if (len == 0) return 0;
+    c = b[0];
+
+    if (c == 0x1B) {
+        if (len == 1) {
+            if (!final) return 0;
+            *out = spool_key_msg(SPOOL_KEY_ESC, 0);
+            return 1;
+        }
+        if (b[1] == '[') return spool__parse_csi(b, len, final, out);
+        if (b[1] == 'O') { /* SS3: ESC O <letter>, used by some arrow/F keys */
+            uint32_t key;
+            if (len < 3) {
+                if (!final) return 0;
+                *out = spool_key_msg('O', SPOOL_MOD_ALT);
+                return 2;
+            }
+            key = spool__letter_key(b[2]);
+            if (key) *out = spool_key_msg(key, 0);
+            else out->type = SPOOL_MSG_NONE;
+            return 3;
+        }
+        if (b[1] == 0x1B) { /* ESC ESC: the first one is the Escape key */
+            *out = spool_key_msg(SPOOL_KEY_ESC, 0);
+            return 1;
+        }
+        {   /* ESC + key = Alt + key */
+            size_t n = spool__parse_input(buf + 1, len - 1, final, out);
+            if (n == 0) return 0;
+            if (out->type == SPOOL_MSG_KEY) out->key.mods |= SPOOL_MOD_ALT;
+            return n + 1;
+        }
+    }
+
+    switch (c) {
+    case '\r': case '\n': *out = spool_key_msg(SPOOL_KEY_ENTER, 0); return 1;
+    case '\t': *out = spool_key_msg(SPOOL_KEY_TAB, 0); return 1;
+    case 0x7F: case 0x08: *out = spool_key_msg(SPOOL_KEY_BACKSPACE, 0); return 1;
+    case 0x00: *out = spool_key_msg(' ', SPOOL_MOD_CTRL); return 1;
+    default: break;
+    }
+    if (c < 0x1B) { /* Ctrl+A .. Ctrl+Z arrive as bytes 1..26 */
+        *out = spool_key_msg((uint32_t)('a' + c - 1), SPOOL_MOD_CTRL);
+        return 1;
+    }
+    if (c < 0x20) { /* 0x1C..0x1F: Ctrl+\ ] ^ _ */
+        *out = spool_key_msg((uint32_t)("\\]^_"[c - 0x1C]), SPOOL_MOD_CTRL);
+        return 1;
+    }
+
+    {   /* A UTF-8 character; wait if it is split across reads. */
+        uint32_t cp;
+        size_t n;
+        if (len < spool__utf8_need(c) && !final) return 0;
+        n = spool_utf8_decode(buf, len, &cp);
+        *out = spool_key_msg(cp, 0);
+        return n;
+    }
 }
 
 #endif /* SPOOL__IMPLEMENTED */
