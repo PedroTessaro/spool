@@ -272,6 +272,110 @@ typedef struct {
 /* Builds a key message (handy for tests). */
 spool_msg spool_key_msg(uint32_t code, unsigned mods);
 
+/* ---- Commands -------------------------------------------------------------
+ *
+ * update returns a command: work for spool to do after the update. Use
+ * SPOOL_NONE for "nothing", spool_quit() to exit, or the constructors below.
+ * Treat spool_cmd as opaque: its fields are internal. */
+typedef struct spool_cmd spool_cmd;
+struct spool_cmd {
+    int kind;
+    spool_msg (*fn)(void *data);
+    void *data;
+    void (*free_fn)(void *data);
+    uint64_t ms;
+    int tick_kind;
+    spool_cmd *batch;
+    int batch_len;
+};
+
+/* Ends the program after this update. */
+spool_cmd spool_quit(void);
+
+#ifdef __cplusplus
+static inline spool_cmd spool__mkcmd(void) { spool_cmd c = {}; return c; }
+#  define SPOOL_NONE spool__mkcmd()
+#else
+#  define SPOOL_NONE ((spool_cmd){0, 0, 0, 0, 0, 0, 0, 0})
+#endif
+
+/* ---- Programs -------------------------------------------------------------
+ *
+ * A program is your model plus two functions:
+ *   update(model, msg) -> command   changes the model in response to msg
+ *   view(model, frame)              draws the model (must not change it)
+ *
+ * The base API uses void pointers. The macros below let you write update and
+ * view with your real model type instead:
+ *
+ *     static spool_cmd update(Model *m, spool_msg msg) { ... }
+ *     static void view(const Model *m, spool_frame *f) { ... }
+ *     SPOOL_DEFINE(Model, update, view)
+ *     int main(void) { Model m = {0}; return SPOOL_RUN(&m, update, view); }
+ */
+typedef struct {
+    void *model;
+    spool_cmd (*update)(void *model, spool_msg msg);
+    void (*view)(const void *model, spool_frame *f);
+} spool_program;
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define SPOOL__MAYBE_UNUSED __attribute__((unused))
+#else
+#  define SPOOL__MAYBE_UNUSED
+#endif
+
+/* Generates void* adapters ("thunks") for typed update/view functions. Put
+ * it at file scope, after both functions, without a trailing semicolon. The
+ * compiler checks that update and view have the right signatures for T. */
+#define SPOOL_DEFINE(T, update, view)                                          \
+    SPOOL__MAYBE_UNUSED static spool_cmd update##_spool__thunk(void *m,        \
+                                                               spool_msg msg) { \
+        return update((T *)m, msg);                                            \
+    }                                                                          \
+    SPOOL__MAYBE_UNUSED static void view##_spool__thunk(const void *m,         \
+                                                        spool_frame *f) {      \
+        view((const T *)m, f);                                                 \
+    }
+
+#ifdef __cplusplus
+static inline spool_program spool__mkprogram(void *m,
+                                             spool_cmd (*u)(void *, spool_msg),
+                                             void (*v)(const void *, spool_frame *)) {
+    spool_program p; p.model = m; p.update = u; p.view = v; return p;
+}
+#  define SPOOL_PROGRAM(model, update, view) \
+    spool__mkprogram((void *)(model), update##_spool__thunk, view##_spool__thunk)
+#else
+/* A spool_program value for a model and functions passed to SPOOL_DEFINE. */
+#  define SPOOL_PROGRAM(model, update, view) \
+    ((spool_program){(void *)(model), update##_spool__thunk, view##_spool__thunk})
+#endif
+
+/* Runs the program in the terminal until it quits. Returns SPOOL_OK or an
+ * SPOOL_ERR_* code. */
+int spool_run(const spool_program *p);
+#define SPOOL_RUN(model, update, view) spool_run(&SPOOL_PROGRAM(model, update, view))
+
+enum { SPOOL_OK = 0, SPOOL_ERR_NOT_TTY = 1, SPOOL_ERR_IO = 2, SPOOL_ERR_NOMEM = 3 };
+
+/* ---- Headless: test programs without a terminal ---------------------------
+ *
+ * Runs a program in memory: send it messages, advance its clock, and inspect
+ * what view drew. Commands run synchronously; time only moves when you call
+ * spool_headless_advance. */
+typedef struct spool_headless spool_headless;
+
+/* Starts the program (it receives SPOOL_MSG_INIT) on a w x h screen. The
+ * program struct is copied. Returns NULL when out of memory. */
+spool_headless *spool_headless_new(const spool_program *p, int w, int h);
+void spool_headless_send(spool_headless *h, spool_msg msg);
+void spool_headless_resize(spool_headless *h, int w, int hgt);
+void spool_headless_advance(spool_headless *h, uint64_t ms);
+const spool_frame *spool_headless_frame(const spool_headless *h);
+int spool_headless_quit_requested(const spool_headless *h);
+void spool_headless_free(spool_headless *h);
+
 #ifdef __cplusplus
 }
 #endif
@@ -1183,6 +1287,297 @@ SPOOL__FN size_t spool__parse_input(const char *buf, size_t len, int final,
         *out = spool_key_msg(cp, 0);
         return n;
     }
+}
+
+/* ======================================================================== */
+/*  Commands                                                                */
+/* ======================================================================== */
+
+enum {
+    SPOOL__CMD_NONE = 0,
+    SPOOL__CMD_QUIT,
+    SPOOL__CMD_FN,
+    SPOOL__CMD_TICK,
+    SPOOL__CMD_BATCH
+};
+
+spool_cmd spool_quit(void) {
+    spool_cmd c = SPOOL_NONE;
+    c.kind = SPOOL__CMD_QUIT;
+    return c;
+}
+
+/* ======================================================================== */
+/*  Engine: the Elm loop, independent of any terminal                       */
+/* ======================================================================== */
+
+/* The engine is the heart of spool:
+ *
+ *     message queue -> update(model, msg) -> command -> (more messages)
+ *                                     \-> view(model, frame) when changed
+ *
+ * It knows nothing about terminals or real time: the caller says what time
+ * it is (now_ms) and decides what to do with the drawn frames. The real
+ * runtime (spool_run) and the headless backend both drive it. */
+
+typedef struct {
+    uint64_t due;
+    int kind;
+} spool__timer;
+
+typedef struct {
+    spool_program prog;
+    spool_msg *queue;          /* ring buffer */
+    size_t qhead, qlen, qcap;
+    spool__timer *timers;
+    size_t ntimers, tcap;
+    spool__grid front;         /* what the terminal shows */
+    spool__grid back;          /* where view draws the next frame */
+    uint64_t now;
+    int quit;                  /* spool_quit() was returned */
+    int dirty;                 /* the model may have changed: call view */
+    int full_redraw;           /* next render must repaint everything */
+} spool__engine;
+
+/* Frees what an undelivered message owns (the ownership rule). */
+static void spool__msg_discard(spool_msg *m) {
+    if (m->type == SPOOL_MSG_USER && m->user.free_fn) m->user.free_fn(m->user.ptr);
+}
+
+SPOOL__FN void spool__engine_push(spool__engine *e, spool_msg msg) {
+    if (msg.type == SPOOL_MSG_NONE) return;
+    if (e->quit) { spool__msg_discard(&msg); return; }
+    if (e->qlen == e->qcap) {
+        size_t cap = e->qcap ? e->qcap * 2 : 16, i;
+        spool_msg *q = (spool_msg *)SPOOL_MALLOC(sizeof(spool_msg) * cap);
+        if (!q) { spool__msg_discard(&msg); return; }
+        for (i = 0; i < e->qlen; i++) q[i] = e->queue[(e->qhead + i) % e->qcap];
+        SPOOL_FREE(e->queue);
+        e->queue = q;
+        e->qhead = 0;
+        e->qcap = cap;
+    }
+    e->queue[(e->qhead + e->qlen) % e->qcap] = msg;
+    e->qlen++;
+}
+
+static int spool__engine_pop(spool__engine *e, spool_msg *out) {
+    if (e->qlen == 0) return 0;
+    *out = e->queue[e->qhead];
+    e->qhead = (e->qhead + 1) % e->qcap;
+    e->qlen--;
+    return 1;
+}
+
+static void spool__engine_add_timer(spool__engine *e, uint64_t due, int kind) {
+    if (e->ntimers == e->tcap) {
+        size_t cap = e->tcap ? e->tcap * 2 : 8;
+        spool__timer *t = (spool__timer *)SPOOL_REALLOC(e->timers, sizeof(spool__timer) * cap);
+        if (!t) return;
+        e->timers = t;
+        e->tcap = cap;
+    }
+    e->timers[e->ntimers].due = due;
+    e->timers[e->ntimers].kind = kind;
+    e->ntimers++;
+}
+
+/* Releases a command without running it (its data is still freed). */
+static void spool__cmd_discard(spool_cmd *c) {
+    int i;
+    if (c->kind == SPOOL__CMD_FN && c->free_fn) c->free_fn(c->data);
+    if (c->kind == SPOOL__CMD_BATCH) {
+        for (i = 0; i < c->batch_len; i++) spool__cmd_discard(&c->batch[i]);
+        SPOOL_FREE(c->batch);
+    }
+}
+
+/* Runs a command. In this version commands run synchronously, right here;
+ * the API is shaped so that a later version can run FN commands on a thread
+ * without changing user code. Once quit is requested, remaining commands are
+ * discarded (their data still freed). */
+static void spool__engine_run_cmd(spool__engine *e, spool_cmd *c) {
+    int i;
+    if (e->quit) { spool__cmd_discard(c); return; }
+    switch (c->kind) {
+    case SPOOL__CMD_QUIT:
+        e->quit = 1;
+        break;
+    case SPOOL__CMD_FN: {
+        spool_msg m = c->fn(c->data);
+        if (c->free_fn) c->free_fn(c->data);
+        spool__engine_push(e, m);
+        break;
+    }
+    case SPOOL__CMD_TICK:
+        spool__engine_add_timer(e, e->now + c->ms, c->tick_kind);
+        break;
+    case SPOOL__CMD_BATCH:
+        for (i = 0; i < c->batch_len; i++) spool__engine_run_cmd(e, &c->batch[i]);
+        SPOOL_FREE(c->batch);
+        break;
+    default:
+        break;
+    }
+}
+
+SPOOL__FN int spool__engine_init(spool__engine *e, const spool_program *p, int w, int h) {
+    spool_msg init;
+    memset(e, 0, sizeof *e);
+    e->prog = *p;
+    if (spool__grid_init(&e->front, w, h) != 0 || spool__grid_init(&e->back, w, h) != 0)
+        return -1;
+    memset(&init, 0, sizeof init);
+    init.type = SPOOL_MSG_INIT;
+    spool__engine_push(e, init);
+    e->dirty = 1;
+    e->full_redraw = 1;
+    return 0;
+}
+
+/* Moves pending timers that are due into the queue, earliest first. */
+static void spool__engine_fire_timers(spool__engine *e) {
+    for (;;) {
+        size_t i, best = (size_t)-1;
+        spool_msg m;
+        for (i = 0; i < e->ntimers; i++)
+            if (e->timers[i].due <= e->now &&
+                (best == (size_t)-1 || e->timers[i].due < e->timers[best].due))
+                best = i;
+        if (best == (size_t)-1) return;
+        memset(&m, 0, sizeof m);
+        m.type = SPOOL_MSG_TICK;
+        m.tick.kind = e->timers[best].kind;
+        m.tick.time_ms = e->timers[best].due;
+        e->timers[best] = e->timers[--e->ntimers];
+        spool__engine_push(e, m);
+    }
+}
+
+/* Milliseconds until the next timer is due, or -1 if there is none. */
+SPOOL__FN long spool__engine_next_timer(const spool__engine *e) {
+    size_t i;
+    long best = -1;
+    for (i = 0; i < e->ntimers; i++) {
+        long d = e->timers[i].due <= e->now ? 0 : (long)(e->timers[i].due - e->now);
+        if (best < 0 || d < best) best = d;
+    }
+    return best;
+}
+
+/* Advances the engine to now_ms: fires timers and feeds queued messages to
+ * update. At most a bounded number of messages per step, so a program whose
+ * commands keep producing messages cannot freeze the screen. */
+SPOOL__FN void spool__engine_step(spool__engine *e, uint64_t now_ms) {
+    int budget = 1024;
+    spool_msg msg;
+    if (now_ms > e->now) e->now = now_ms;
+    spool__engine_fire_timers(e);
+    while (!e->quit && budget-- > 0 && spool__engine_pop(e, &msg)) {
+        spool_cmd cmd = e->prog.update(e->prog.model, msg);
+        e->dirty = 1;
+        spool__engine_run_cmd(e, &cmd);
+    }
+}
+
+/* Calls view if needed. Returns 1 when a new frame was drawn into back. */
+SPOOL__FN int spool__engine_draw(spool__engine *e) {
+    spool_frame f;
+    if (!e->dirty) return 0;
+    spool__grid_clear(&e->back);
+    f = spool__frame_of(&e->back);
+    e->prog.view(e->prog.model, &f);
+    e->dirty = 0;
+    return 1;
+}
+
+/* After rendering back to the terminal, back becomes the new front. */
+SPOOL__FN void spool__engine_swap(spool__engine *e) {
+    spool__grid t = e->front;
+    e->front = e->back;
+    e->back = t;
+    e->full_redraw = 0;
+}
+
+SPOOL__FN void spool__engine_resize(spool__engine *e, int w, int h) {
+    spool_msg m;
+    if (w < 0) w = 0;
+    if (h < 0) h = 0;
+    spool__grid_resize(&e->front, w, h);
+    spool__grid_resize(&e->back, w, h);
+    memset(&m, 0, sizeof m);
+    m.type = SPOOL_MSG_RESIZE;
+    m.size.width = e->back.w;
+    m.size.height = e->back.h;
+    spool__engine_push(e, m);
+    e->dirty = 1;
+    e->full_redraw = 1;
+}
+
+SPOOL__FN void spool__engine_destroy(spool__engine *e) {
+    spool_msg m;
+    while (spool__engine_pop(e, &m)) spool__msg_discard(&m);
+    SPOOL_FREE(e->queue);
+    SPOOL_FREE(e->timers);
+    spool__grid_free(&e->front);
+    spool__grid_free(&e->back);
+    memset(e, 0, sizeof *e);
+}
+
+/* ======================================================================== */
+/*  Headless backend                                                        */
+/* ======================================================================== */
+
+struct spool_headless {
+    spool__engine engine;
+    spool_frame frame;
+};
+
+static void spool__headless_update(spool_headless *h) {
+    spool__engine_step(&h->engine, h->engine.now);
+    spool__engine_draw(&h->engine);
+    h->frame = spool__frame_of(&h->engine.back);
+}
+
+spool_headless *spool_headless_new(const spool_program *p, int w, int h) {
+    spool_headless *hl = (spool_headless *)SPOOL_MALLOC(sizeof *hl);
+    if (!hl) return NULL;
+    if (spool__engine_init(&hl->engine, p, w < 0 ? 0 : w, h < 0 ? 0 : h) != 0) {
+        spool__engine_destroy(&hl->engine);
+        SPOOL_FREE(hl);
+        return NULL;
+    }
+    spool__headless_update(hl);
+    return hl;
+}
+
+void spool_headless_send(spool_headless *h, spool_msg msg) {
+    spool__engine_push(&h->engine, msg);
+    spool__headless_update(h);
+}
+
+void spool_headless_resize(spool_headless *h, int w, int hgt) {
+    spool__engine_resize(&h->engine, w, hgt);
+    spool__headless_update(h);
+}
+
+void spool_headless_advance(spool_headless *h, uint64_t ms) {
+    h->engine.now += ms;
+    spool__headless_update(h);
+}
+
+const spool_frame *spool_headless_frame(const spool_headless *h) {
+    return &h->frame;
+}
+
+int spool_headless_quit_requested(const spool_headless *h) {
+    return h->engine.quit;
+}
+
+void spool_headless_free(spool_headless *h) {
+    if (!h) return;
+    spool__engine_destroy(&h->engine);
+    SPOOL_FREE(h);
 }
 
 #endif /* SPOOL__IMPLEMENTED */
