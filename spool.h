@@ -292,6 +292,27 @@ struct spool_cmd {
 /* Ends the program after this update. */
 spool_cmd spool_quit(void);
 
+/* Runs fn(data) and delivers the message it returns to update. Ownership:
+ * after update returns the command, data belongs to spool, which calls
+ * free_fn(data) (if not NULL) once fn has run, or if it never runs because
+ * the program quit first. In this version fn runs synchronously, before the
+ * next message is handled; a future version will run it on a thread, with
+ * the same API. */
+spool_cmd spool_cmd_fn(spool_msg (*fn)(void *data), void *data, void (*free_fn)(void *data));
+
+/* Delivers one SPOOL_MSG_TICK (with this kind) after ms milliseconds. Fires
+ * once: to repeat, return spool_tick again when you handle the tick. */
+spool_cmd spool_tick(uint64_t ms, int kind);
+
+/* Runs several commands, in order: spool_batch(2, cmd_a, cmd_b). */
+spool_cmd spool_batch(int count, ...);
+
+/* User messages: kind is yours to define. spool_user_msg carries a pointer
+ * (see spool_user_data for the ownership rule); the others carry a value. */
+spool_msg spool_user_msg(int kind, void *ptr, void (*free_fn)(void *ptr));
+spool_msg spool_user_int(int kind, int64_t i);
+spool_msg spool_user_double(int kind, double d);
+
 #ifdef __cplusplus
 static inline spool_cmd spool__mkcmd(void) { spool_cmd c = {}; return c; }
 #  define SPOOL_NONE spool__mkcmd()
@@ -1305,6 +1326,72 @@ spool_cmd spool_quit(void) {
     spool_cmd c = SPOOL_NONE;
     c.kind = SPOOL__CMD_QUIT;
     return c;
+}
+
+spool_cmd spool_cmd_fn(spool_msg (*fn)(void *data), void *data, void (*free_fn)(void *data)) {
+    spool_cmd c = SPOOL_NONE;
+    if (!fn) return c;
+    c.kind = SPOOL__CMD_FN;
+    c.fn = fn;
+    c.data = data;
+    c.free_fn = free_fn;
+    return c;
+}
+
+spool_cmd spool_tick(uint64_t ms, int kind) {
+    spool_cmd c = SPOOL_NONE;
+    c.kind = SPOOL__CMD_TICK;
+    c.ms = ms;
+    c.tick_kind = kind;
+    return c;
+}
+
+static void spool__cmd_discard(spool_cmd *c);
+
+spool_cmd spool_batch(int count, ...) {
+    spool_cmd c = SPOOL_NONE;
+    va_list ap;
+    int i;
+    if (count <= 0) return c;
+    c.batch = (spool_cmd *)SPOOL_MALLOC(sizeof(spool_cmd) * (size_t)count);
+    va_start(ap, count);
+    for (i = 0; i < count; i++) {
+        spool_cmd item = va_arg(ap, spool_cmd);
+        if (c.batch) c.batch[i] = item;
+        else spool__cmd_discard(&item); /* out of memory: still free data */
+    }
+    va_end(ap);
+    if (!c.batch) return c;
+    c.kind = SPOOL__CMD_BATCH;
+    c.batch_len = count;
+    return c;
+}
+
+static spool_msg spool__user(int kind) {
+    spool_msg m;
+    memset(&m, 0, sizeof m);
+    m.type = SPOOL_MSG_USER;
+    m.user.kind = kind;
+    return m;
+}
+
+spool_msg spool_user_msg(int kind, void *ptr, void (*free_fn)(void *ptr)) {
+    spool_msg m = spool__user(kind);
+    m.user.ptr = ptr;
+    m.user.free_fn = free_fn;
+    return m;
+}
+
+spool_msg spool_user_int(int kind, int64_t i) {
+    spool_msg m = spool__user(kind);
+    m.user.i = i;
+    return m;
+}
+
+spool_msg spool_user_double(int kind, double d) {
+    spool_msg m = spool__user(kind);
+    m.user.d = d;
+    return m;
 }
 
 /* ======================================================================== */
