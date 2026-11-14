@@ -1667,6 +1667,282 @@ void spool_headless_free(spool_headless *h) {
     SPOOL_FREE(h);
 }
 
+/* ======================================================================== */
+/*  Terminal backend: POSIX (Linux, macOS, BSD)                             */
+/* ======================================================================== */
+#ifndef _WIN32
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+/* Escape sequences used when taking over and giving back the terminal:
+ *   ESC[?1049h / l   switch to / from the "alternate screen", a separate
+ *                    buffer, so the user's shell output reappears on exit
+ *   ESC[?25l / h     hide / show the cursor
+ *   ESC[2J ESC[H     clear the screen, move the cursor home */
+#define SPOOL__ENTER_SEQ "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H"
+#define SPOOL__LEAVE_SEQ "\x1b[0m\x1b[?25h\x1b[?1049l"
+
+typedef struct spool__term {
+    int in_fd, out_fd;
+    struct termios saved;  /* settings to restore on exit */
+    int active;
+    int wake[2];           /* self-pipe: signal handlers write, poll wakes up */
+} spool__term;
+
+/* Signal handlers can't receive arguments, so the active terminal is a
+ * global. Only one spool program can own the terminal at a time. */
+static spool__term *volatile spool__active_term = NULL;
+static volatile sig_atomic_t spool__sig_resized = 0;
+static volatile sig_atomic_t spool__sig_redraw = 0;
+
+/* Signals that end the process: restore the terminal, then die as usual.
+ * The crash signals (SEGV, BUS, ABRT, FPE, ILL) are best-effort. */
+static const int spool__fatal_signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGSEGV,
+                                           SIGBUS, SIGABRT, SIGFPE, SIGILL};
+#define SPOOL__NFATAL (sizeof spool__fatal_signals / sizeof spool__fatal_signals[0])
+static struct sigaction spool__old_fatal[SPOOL__NFATAL];
+static struct sigaction spool__old_winch, spool__old_tstp, spool__old_cont;
+static int spool__atexit_registered = 0;
+
+/* Writes all of data, retrying on partial writes and EINTR. Only uses
+ * async-signal-safe calls, so it is usable from signal handlers. */
+static int spool__write_all(int fd, const char *data, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(fd, data, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN) { struct pollfd p; p.fd = fd; p.events = POLLOUT; poll(&p, 1, 100); continue; }
+            return -1;
+        }
+        data += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+/* Raw mode: the terminal normally buffers input until Enter (ICANON), echoes
+ * keys (ECHO), turns Ctrl+C into SIGINT (ISIG), translates CR/NL (ICRNL,
+ * OPOST) and handles flow control (IXON). A TUI wants every key, unchanged,
+ * as soon as it is pressed. Same flags as BSD's cfmakeraw(). */
+static void spool__make_raw(struct termios *t) {
+    t->c_iflag &= ~(tcflag_t)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    t->c_oflag &= ~(tcflag_t)OPOST;
+    t->c_lflag &= ~(tcflag_t)(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    t->c_cflag &= ~(tcflag_t)(CSIZE | PARENB);
+    t->c_cflag |= CS8;
+    t->c_cc[VMIN] = 1;
+    t->c_cc[VTIME] = 0;
+}
+
+/* The part of entering/leaving that is safe inside a signal handler. */
+static void spool__tty_raw_on(spool__term *t) {
+    struct termios raw = t->saved;
+    spool__make_raw(&raw);
+    tcsetattr(t->in_fd, TCSANOW, &raw);
+    spool__write_all(t->out_fd, SPOOL__ENTER_SEQ, sizeof SPOOL__ENTER_SEQ - 1);
+}
+
+static void spool__tty_restore(spool__term *t) {
+    spool__write_all(t->out_fd, SPOOL__LEAVE_SEQ, sizeof SPOOL__LEAVE_SEQ - 1);
+    tcsetattr(t->in_fd, TCSANOW, &t->saved);
+}
+
+static void spool__wake(void) {
+    spool__term *t = spool__active_term;
+    if (t) {
+        char c = 1;
+        ssize_t r = write(t->wake[1], &c, 1);
+        (void)r; /* a full pipe already means "wake up" */
+    }
+}
+
+static void spool__on_fatal(int sig) {
+    spool__term *t = spool__active_term;
+    size_t i;
+    if (t) {
+        spool__active_term = NULL;
+        spool__tty_restore(t);
+    }
+    /* Put back the previous handler and re-raise, so the process ends the
+     * way it would have without us (exit status, core dump...). */
+    for (i = 0; i < SPOOL__NFATAL; i++)
+        if (spool__fatal_signals[i] == sig) sigaction(sig, &spool__old_fatal[i], NULL);
+    raise(sig);
+}
+
+static void spool__on_winch(int sig) {
+    (void)sig;
+    spool__sig_resized = 1;
+    spool__wake();
+}
+
+/* Suspend (SIGTSTP, e.g. `kill -TSTP`): give the terminal back, stop for
+ * real, and when the shell resumes us take it over again and repaint. */
+static void spool__on_tstp(int sig) {
+    spool__term *t = spool__active_term;
+    struct sigaction self, dfl;
+    sigset_t set;
+    (void)sig;
+    if (t) spool__tty_restore(t);
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    sigaction(SIGTSTP, &dfl, &self);
+    sigemptyset(&set);
+    sigaddset(&set, SIGTSTP);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    raise(SIGTSTP);                    /* stops here until SIGCONT */
+    sigaction(SIGTSTP, &self, NULL);   /* resumed */
+    if (t && spool__active_term == t) {
+        spool__tty_raw_on(t);
+        spool__sig_redraw = 1;
+        spool__sig_resized = 1;
+        spool__wake();
+    }
+}
+
+static void spool__on_cont(int sig) {
+    (void)sig;
+    spool__sig_redraw = 1;
+    spool__wake();
+}
+
+static void spool__atexit_handler(void) {
+    spool__term *t = spool__active_term;
+    if (t) {
+        spool__active_term = NULL;
+        spool__tty_restore(t);
+    }
+}
+
+static void spool__install(int sig, void (*fn)(int), struct sigaction *old) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = fn;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(sig, &sa, old);
+}
+
+static void spool__restore_handlers(void) {
+    size_t i;
+    for (i = 0; i < SPOOL__NFATAL; i++) sigaction(spool__fatal_signals[i], &spool__old_fatal[i], NULL);
+    sigaction(SIGWINCH, &spool__old_winch, NULL);
+    sigaction(SIGTSTP, &spool__old_tstp, NULL);
+    sigaction(SIGCONT, &spool__old_cont, NULL);
+}
+
+/* Takes over the terminal: raw mode, alternate screen, hidden cursor, and
+ * signal handlers that always give it back. */
+SPOOL__FN int spool__term_enter(spool__term *t, int in_fd, int out_fd) {
+    size_t i;
+    memset(t, 0, sizeof *t);
+    t->in_fd = in_fd;
+    t->out_fd = out_fd;
+    t->wake[0] = t->wake[1] = -1;
+    if (!isatty(in_fd) || !isatty(out_fd)) return SPOOL_ERR_NOT_TTY;
+    if (tcgetattr(in_fd, &t->saved) != 0) return SPOOL_ERR_NOT_TTY;
+    if (pipe(t->wake) != 0) return SPOOL_ERR_IO;
+    for (i = 0; i < 2; i++) {
+        fcntl(t->wake[i], F_SETFL, fcntl(t->wake[i], F_GETFL) | O_NONBLOCK);
+        fcntl(t->wake[i], F_SETFD, FD_CLOEXEC);
+    }
+
+    spool__sig_resized = spool__sig_redraw = 0;
+    spool__active_term = t;
+    t->active = 1;
+    for (i = 0; i < SPOOL__NFATAL; i++)
+        spool__install(spool__fatal_signals[i], spool__on_fatal, &spool__old_fatal[i]);
+    spool__install(SIGWINCH, spool__on_winch, &spool__old_winch);
+    spool__install(SIGTSTP, spool__on_tstp, &spool__old_tstp);
+    spool__install(SIGCONT, spool__on_cont, &spool__old_cont);
+    if (!spool__atexit_registered) {
+        atexit(spool__atexit_handler);
+        spool__atexit_registered = 1;
+    }
+    spool__tty_raw_on(t);
+    return SPOOL_OK;
+}
+
+/* Gives the terminal back exactly as we found it. Safe to call twice. */
+SPOOL__FN void spool__term_leave(spool__term *t) {
+    if (!t->active) return;
+    t->active = 0;
+    if (spool__active_term == t) spool__active_term = NULL;
+    spool__tty_restore(t);
+    spool__restore_handlers();
+    close(t->wake[0]);
+    close(t->wake[1]);
+    t->wake[0] = t->wake[1] = -1;
+}
+
+SPOOL__FN int spool__term_size(spool__term *t, int *w, int *h) {
+    struct winsize ws;
+    if (ioctl(t->out_fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+        *w = ws.ws_col;
+        *h = ws.ws_row;
+        return 0;
+    }
+    *w = 80;
+    *h = 24;
+    return -1;
+}
+
+/* Waits up to timeout_ms (-1 = forever) for input. Returns the number of
+ * bytes read, 0 on timeout or interruption (check *resized), -1 on error or
+ * end of input. */
+SPOOL__FN int spool__term_read(spool__term *t, char *buf, size_t cap, int timeout_ms,
+                               int *resized) {
+    struct pollfd fds[2];
+    int r;
+    fds[0].fd = t->in_fd;
+    fds[0].events = POLLIN;
+    fds[0].revents = 0;
+    fds[1].fd = t->wake[0];
+    fds[1].events = POLLIN;
+    fds[1].revents = 0;
+    if (spool__sig_resized) { spool__sig_resized = 0; *resized = 1; }
+    r = poll(fds, 2, timeout_ms);
+    if (r < 0) return errno == EINTR ? 0 : -1;
+    if (fds[1].revents & POLLIN) {
+        char drain[64];
+        while (read(t->wake[0], drain, sizeof drain) > 0) {}
+    }
+    if (spool__sig_resized) { spool__sig_resized = 0; *resized = 1; }
+    if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+        ssize_t n = read(t->in_fd, buf, cap);
+        if (n < 0) return (errno == EINTR || errno == EAGAIN) ? 0 : -1;
+        if (n == 0) return -1; /* end of input: the terminal went away */
+        return (int)n;
+    }
+    return 0;
+}
+
+SPOOL__FN int spool__term_write(spool__term *t, const char *data, size_t len) {
+    return spool__write_all(t->out_fd, data, len);
+}
+
+/* 1 when we were suspended/resumed and the whole screen must be repainted. */
+SPOOL__FN int spool__term_take_redraw(spool__term *t) {
+    (void)t;
+    if (!spool__sig_redraw) return 0;
+    spool__sig_redraw = 0;
+    return 1;
+}
+
+SPOOL__FN uint64_t spool__now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+#endif /* !_WIN32 */
+
 #endif /* SPOOL__IMPLEMENTED */
 #endif /* SPOOL_IMPLEMENTATION */
 

@@ -42,3 +42,11 @@ spool_test(test_render)
 spool_test(test_input)
 spool_test(test_engine)
 spool_test(test_cmds)
+
+# Tests that need a real pseudo-terminal (POSIX only).
+if(NOT WIN32)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set(SPOOL_PTY_LIBS util)
+    endif()
+    spool_test(test_term_posix ${SPOOL_PTY_LIBS})
+endif()
