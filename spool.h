@@ -1943,6 +1943,214 @@ SPOOL__FN uint64_t spool__now_ms(void) {
 
 #endif /* !_WIN32 */
 
+/* ======================================================================== */
+/*  Terminal backend: Windows 10+ console                                   */
+/* ======================================================================== */
+
+/* The Windows console hands us text as UTF-16 code units. Characters outside
+ * the Basic Multilingual Plane (most emoji) arrive as two units, a "surrogate
+ * pair", possibly in separate events, so the high half is kept in
+ * *pending_high until its partner arrives. Unpaired halves become U+FFFD.
+ * Writes at most 8 bytes to out and returns how many. */
+SPOOL__FN size_t spool__utf16_to_utf8(uint16_t unit, uint16_t *pending_high, char out[8]) {
+    size_t n = 0;
+    if (unit >= 0xD800 && unit <= 0xDBFF) {           /* high surrogate */
+        if (*pending_high) n += spool_utf8_encode(0xFFFD, out);
+        *pending_high = unit;
+        return n;
+    }
+    if (unit >= 0xDC00 && unit <= 0xDFFF) {           /* low surrogate */
+        if (*pending_high) {
+            uint32_t cp = 0x10000u + (((uint32_t)*pending_high - 0xD800u) << 10) +
+                          ((uint32_t)unit - 0xDC00u);
+            *pending_high = 0;
+            return spool_utf8_encode(cp, out);
+        }
+        return spool_utf8_encode(0xFFFD, out);
+    }
+    if (*pending_high) {
+        n += spool_utf8_encode(0xFFFD, out);
+        *pending_high = 0;
+    }
+    return n + spool_utf8_encode(unit, out + n);
+}
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+/* Older SDKs may lack these (they exist since Windows 10). */
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#  define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+#ifndef DISABLE_NEWLINE_AUTO_RETURN
+#  define DISABLE_NEWLINE_AUTO_RETURN 0x0008
+#endif
+#ifndef ENABLE_VIRTUAL_TERMINAL_INPUT
+#  define ENABLE_VIRTUAL_TERMINAL_INPUT 0x0200
+#endif
+
+#define SPOOL__ENTER_SEQ "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H"
+#define SPOOL__LEAVE_SEQ "\x1b[0m\x1b[?25h\x1b[?1049l"
+
+/* Since Windows 10 the console understands the same escape sequences as
+ * Unix terminals (ENABLE_VIRTUAL_TERMINAL_PROCESSING), and with
+ * ENABLE_VIRTUAL_TERMINAL_INPUT it reports special keys as the same
+ * sequences too, so the POSIX input parser is reused as is. What differs:
+ * input arrives as INPUT_RECORDs with UTF-16 characters, and window size
+ * changes arrive as WINDOW_BUFFER_SIZE_EVENT records instead of SIGWINCH. */
+typedef struct spool__term {
+    HANDLE in, out;
+    DWORD old_in_mode, old_out_mode;
+    UINT old_in_cp, old_out_cp;
+    int active;
+    uint16_t pending_high;
+} spool__term;
+
+static spool__term *volatile spool__active_term = NULL;
+static int spool__atexit_registered = 0;
+
+static void spool__win_write(HANDLE h, const char *data, size_t len) {
+    while (len > 0) {
+        DWORD wrote = 0;
+        DWORD chunk = len > 0x10000 ? 0x10000 : (DWORD)len;
+        if (!WriteFile(h, data, chunk, &wrote, NULL) || wrote == 0) return;
+        data += wrote;
+        len -= wrote;
+    }
+}
+
+static void spool__win_restore(spool__term *t) {
+    spool__win_write(t->out, SPOOL__LEAVE_SEQ, sizeof SPOOL__LEAVE_SEQ - 1);
+    SetConsoleMode(t->in, t->old_in_mode);
+    SetConsoleMode(t->out, t->old_out_mode);
+    SetConsoleCP(t->old_in_cp);
+    SetConsoleOutputCP(t->old_out_cp);
+}
+
+/* Called on its own thread when the console window is closed, the user logs
+ * off, etc. Restore the console, then let the default handler end us. */
+static BOOL WINAPI spool__ctrl_handler(DWORD type) {
+    spool__term *t = spool__active_term;
+    (void)type;
+    if (t) {
+        spool__active_term = NULL;
+        spool__win_restore(t);
+    }
+    return FALSE;
+}
+
+static void spool__atexit_handler(void) {
+    spool__term *t = spool__active_term;
+    if (t) {
+        spool__active_term = NULL;
+        spool__win_restore(t);
+    }
+}
+
+/* in_fd/out_fd are ignored on Windows: the standard handles are used. */
+SPOOL__FN int spool__term_enter(spool__term *t, int in_fd, int out_fd) {
+    DWORD out_mode, in_mode;
+    (void)in_fd;
+    (void)out_fd;
+    memset(t, 0, sizeof *t);
+    t->in = GetStdHandle(STD_INPUT_HANDLE);
+    t->out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!GetConsoleMode(t->in, &t->old_in_mode) || !GetConsoleMode(t->out, &t->old_out_mode))
+        return SPOOL_ERR_NOT_TTY;
+    t->old_in_cp = GetConsoleCP();
+    t->old_out_cp = GetConsoleOutputCP();
+
+    out_mode = t->old_out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING |
+               DISABLE_NEWLINE_AUTO_RETURN;
+    if (!SetConsoleMode(t->out, out_mode)) {
+        out_mode &= ~(DWORD)DISABLE_NEWLINE_AUTO_RETURN;
+        if (!SetConsoleMode(t->out, out_mode)) return SPOOL_ERR_NOT_TTY; /* pre-Windows 10 */
+    }
+    /* No line buffering, no echo, no Ctrl+C processing (it arrives as a
+     * key, like in raw mode on Unix). */
+    in_mode = ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT;
+    if (!SetConsoleMode(t->in, in_mode)) {
+        SetConsoleMode(t->out, t->old_out_mode);
+        return SPOOL_ERR_NOT_TTY;
+    }
+    SetConsoleCP(CP_UTF8);
+    SetConsoleOutputCP(CP_UTF8);
+
+    t->active = 1;
+    spool__active_term = t;
+    SetConsoleCtrlHandler(spool__ctrl_handler, TRUE);
+    if (!spool__atexit_registered) {
+        atexit(spool__atexit_handler);
+        spool__atexit_registered = 1;
+    }
+    spool__win_write(t->out, SPOOL__ENTER_SEQ, sizeof SPOOL__ENTER_SEQ - 1);
+    return SPOOL_OK;
+}
+
+SPOOL__FN void spool__term_leave(spool__term *t) {
+    if (!t->active) return;
+    t->active = 0;
+    if (spool__active_term == t) spool__active_term = NULL;
+    spool__win_restore(t);
+    SetConsoleCtrlHandler(spool__ctrl_handler, FALSE);
+}
+
+SPOOL__FN int spool__term_size(spool__term *t, int *w, int *h) {
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (GetConsoleScreenBufferInfo(t->out, &info)) {
+        *w = info.srWindow.Right - info.srWindow.Left + 1;
+        *h = info.srWindow.Bottom - info.srWindow.Top + 1;
+        return 0;
+    }
+    *w = 80;
+    *h = 24;
+    return -1;
+}
+
+SPOOL__FN int spool__term_read(spool__term *t, char *buf, size_t cap, int timeout_ms,
+                               int *resized) {
+    INPUT_RECORD recs[32];
+    DWORD count = 0, i, max;
+    size_t len = 0;
+    DWORD wait = WaitForSingleObject(t->in, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+    if (wait == WAIT_TIMEOUT) return 0;
+    if (wait != WAIT_OBJECT_0) return -1;
+    /* Each record can produce up to 8 bytes; never read more than fits. */
+    max = (DWORD)(cap / 8);
+    if (max == 0) return 0;
+    if (max > 32) max = 32;
+    if (!ReadConsoleInputW(t->in, recs, max, &count)) return -1;
+    for (i = 0; i < count; i++) {
+        if (recs[i].EventType == WINDOW_BUFFER_SIZE_EVENT) {
+            *resized = 1;
+        } else if (recs[i].EventType == KEY_EVENT && recs[i].Event.KeyEvent.bKeyDown) {
+            uint16_t unit = (uint16_t)recs[i].Event.KeyEvent.uChar.UnicodeChar;
+            if (unit != 0)
+                len += spool__utf16_to_utf8(unit, &t->pending_high, buf + len);
+        }
+    }
+    return (int)len;
+}
+
+SPOOL__FN int spool__term_write(spool__term *t, const char *data, size_t len) {
+    spool__win_write(t->out, data, len);
+    return 0;
+}
+
+SPOOL__FN int spool__term_take_redraw(spool__term *t) {
+    (void)t;
+    return 0;
+}
+
+SPOOL__FN uint64_t spool__now_ms(void) {
+    return (uint64_t)GetTickCount64();
+}
+
+#endif /* _WIN32 */
+
 #endif /* SPOOL__IMPLEMENTED */
 #endif /* SPOOL_IMPLEMENTATION */
 
