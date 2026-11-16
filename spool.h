@@ -2151,6 +2151,134 @@ SPOOL__FN uint64_t spool__now_ms(void) {
 
 #endif /* _WIN32 */
 
+/* ======================================================================== */
+/*  spool_run: the real event loop                                          */
+/* ======================================================================== */
+
+#define SPOOL__ESC_TIMEOUT_MS 50 /* how long a lone ESC waits for the rest */
+#define SPOOL__FRAME_MS 16       /* at most ~60 renders per second */
+
+static long spool__min_timeout(long a, long b) {
+    if (a < 0) return b;
+    if (b < 0) return a;
+    return a < b ? a : b;
+}
+
+/* Feeds buffered input bytes to the parser and queues the resulting
+ * messages. Returns how many bytes are left (an incomplete sequence). */
+static size_t spool__feed_input(spool__engine *e, char *buf, size_t len, int final) {
+    size_t off = 0;
+    while (off < len) {
+        spool_msg msg;
+        size_t n = spool__parse_input(buf + off, len - off, final, &msg);
+        if (n == 0) break;
+        spool__engine_push(e, msg);
+        off += n;
+    }
+    memmove(buf, buf + off, len - off);
+    return len - off;
+}
+
+/* One iteration of the loop:
+ *   1. let the engine catch up (timers, queued messages -> update)
+ *   2. if the model changed, call view and write the diff (rate-limited)
+ *   3. sleep until input arrives or something is due
+ *   4. turn the input into messages */
+int spool_run(const spool_program *p) {
+    spool__term term;
+    spool__engine engine;
+    spool__buf out = {NULL, 0, 0};
+    char input[512];
+    size_t input_len = 0;
+    uint64_t last_render = 0, pending_since = 0;
+    spool_color_mode mode;
+    int w, h, rc;
+#ifdef _WIN32
+    const int in_fd = 0, out_fd = 1;
+#else
+    const int in_fd = STDIN_FILENO, out_fd = STDOUT_FILENO;
+#endif
+
+    rc = spool__term_enter(&term, in_fd, out_fd);
+    if (rc != SPOOL_OK) return rc;
+    spool__term_size(&term, &w, &h);
+#ifdef _WIN32
+    mode = spool__detect_color_mode(getenv("NO_COLOR"), "truecolor", NULL);
+#else
+    mode = spool__detect_color_mode(getenv("NO_COLOR"), getenv("COLORTERM"), getenv("TERM"));
+#endif
+    if (spool__engine_init(&engine, p, w, h) != 0) {
+        spool__term_leave(&term);
+        spool__engine_destroy(&engine);
+        return SPOOL_ERR_NOMEM;
+    }
+
+    for (;;) {
+        uint64_t now = spool__now_ms();
+        long timeout;
+        int resized = 0, n, final;
+
+        spool__engine_step(&engine, now);
+        if (engine.quit) break;
+
+        if (engine.dirty && (last_render == 0 || now - last_render >= SPOOL__FRAME_MS)) {
+            spool__engine_draw(&engine);
+            out.len = 0;
+            spool__render(engine.full_redraw ? NULL : &engine.front, &engine.back,
+                          engine.full_redraw, &out, mode);
+            if (out.len && spool__term_write(&term, out.data, out.len) != 0) {
+                rc = SPOOL_ERR_IO;
+                break;
+            }
+            spool__engine_swap(&engine);
+            last_render = now ? now : 1;
+        }
+
+        /* How long may we sleep? Until the next timer, the ESC deadline, or
+         * the next allowed frame; forever if nothing is pending. */
+        timeout = spool__engine_next_timer(&engine);
+        if (input_len > 0) {
+            long left = SPOOL__ESC_TIMEOUT_MS - (long)(now - pending_since);
+            timeout = spool__min_timeout(timeout, left < 0 ? 0 : left);
+        }
+        if (engine.dirty) {
+            long left = SPOOL__FRAME_MS - (long)(now - last_render);
+            timeout = spool__min_timeout(timeout, left < 0 ? 0 : left);
+        }
+        if (engine.qlen > 0) timeout = 0;
+
+        n = spool__term_read(&term, input + input_len, sizeof input - input_len,
+                             (int)timeout, &resized);
+        if (n < 0) {
+            rc = SPOOL_ERR_IO;
+            break;
+        }
+        if (resized) {
+            spool__term_size(&term, &w, &h);
+            spool__engine_resize(&engine, w, h);
+        }
+        if (spool__term_take_redraw(&term)) {
+            engine.full_redraw = 1;
+            engine.dirty = 1;
+        }
+        if (n > 0 && input_len == 0) pending_since = spool__now_ms();
+        input_len += (size_t)n;
+
+        /* Bytes that still look incomplete are flushed as-is once they have
+         * waited long enough (a lone ESC is the Escape key) or the buffer
+         * is full. */
+        final = input_len == sizeof input ||
+                (input_len > 0 && spool__now_ms() - pending_since >= SPOOL__ESC_TIMEOUT_MS);
+        input_len = spool__feed_input(&engine, input, input_len, final);
+        if (input_len > 0 && n > 0) pending_since = spool__now_ms();
+    }
+
+    spool__term_leave(&term);
+    spool__engine_destroy(&engine);
+    spool__buf_free(&out);
+    return rc;
+}
+
 #endif /* SPOOL__IMPLEMENTED */
 #endif /* SPOOL_IMPLEMENTATION */
 
