@@ -1,7 +1,7 @@
 # CMake is only used to build spool's own tests and examples.
 # Users of the library just copy spool.h into their project.
 cmake_minimum_required(VERSION 3.16)
-project(spool C)
+project(spool C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -52,3 +52,20 @@ if(NOT WIN32)
     spool_test(test_run_posix ${SPOOL_PTY_LIBS})
 endif()
 spool_test(test_win_utf16)
+
+# The header must also work from C++.
+add_executable(test_cpp tests/test_cpp.cpp)
+set_target_properties(test_cpp PROPERTIES CXX_STANDARD 11 CXX_STANDARD_REQUIRED ON)
+if(MSVC)
+    target_compile_options(test_cpp PRIVATE /W4 /WX /utf-8 /D_CRT_SECURE_NO_WARNINGS)
+else()
+    target_compile_options(test_cpp PRIVATE -Wall -Wextra -pedantic -Werror)
+endif()
+add_test(NAME test_cpp COMMAND test_cpp)
+
+if(SPOOL_BUILD_EXAMPLES)
+    foreach(example counter stopwatch showcase)
+        add_executable(${example} examples/${example}.c)
+        target_compile_options(${example} PRIVATE ${SPOOL_WARNINGS})
+    endforeach()
+endif()

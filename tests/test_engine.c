@@ -89,7 +89,7 @@ TEST(test_resize_extremes) {
     spool_headless_resize(h, 200, 60);
     r = spool_frame_rect(spool_headless_frame(h));
     CHECK(r.w == 200 && r.h == 60);
-    CHECK_EQ_INT(m.resizes, 3);
+    CHECK_EQ_INT(m.resizes, 4); /* initial size + 3 resizes */
     CHECK_EQ_INT(m.last_h, 60);
     CHECK_EQ_STR(line0(h), "Count: 0");
 
@@ -99,8 +99,19 @@ TEST(test_resize_extremes) {
     spool_headless_free(h);
 }
 
+TEST(test_initial_size) {
+    /* Right after INIT the program learns the screen size. */
+    Model m = {0};
+    spool_headless *h = spool_headless_new(&SPOOL_PROGRAM(&m, update, view), 20, 3);
+    CHECK_EQ_INT(m.resizes, 1);
+    CHECK_EQ_INT(m.last_w, 20);
+    CHECK_EQ_INT(m.last_h, 3);
+    spool_headless_free(h);
+}
+
 int main(void) {
     RUN(test_init_first);
+    RUN(test_initial_size);
     RUN(test_counter_keys);
     RUN(test_quit);
     RUN(test_resize_extremes);

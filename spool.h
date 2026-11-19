@@ -203,7 +203,7 @@ typedef enum {
     SPOOL_MSG_NONE,   /* nothing (ignored input) */
     SPOOL_MSG_INIT,   /* always the first message: return your initial command */
     SPOOL_MSG_KEY,    /* msg.key */
-    SPOOL_MSG_RESIZE, /* msg.size */
+    SPOOL_MSG_RESIZE, /* msg.size: sent at startup and on every resize */
     SPOOL_MSG_TICK,   /* msg.tick */
     SPOOL_MSG_USER    /* msg.user: your own messages */
 } spool_msg_type;
@@ -1516,6 +1516,11 @@ SPOOL__FN int spool__engine_init(spool__engine *e, const spool_program *p, int w
         return -1;
     memset(&init, 0, sizeof init);
     init.type = SPOOL_MSG_INIT;
+    spool__engine_push(e, init);
+    /* Then the screen size, so layouts can be computed from the start. */
+    init.type = SPOOL_MSG_RESIZE;
+    init.size.width = w;
+    init.size.height = h;
     spool__engine_push(e, init);
     e->dirty = 1;
     e->full_redraw = 1;
