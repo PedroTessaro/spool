@@ -93,22 +93,29 @@ typedef enum {
     SPOOL_COLORS_TRUE  /* 24-bit "truecolor" */
 } spool_color_mode;
 
-#ifdef __cplusplus
-static inline spool_color spool__mkcolor(uint8_t k, uint8_t i, uint8_t r,
-                                         uint8_t g, uint8_t b) {
-    spool_color c; c.kind = k; c.index = i; c.r = r; c.g = g; c.b = b;
+/* Values are built by small inline functions rather than compound
+ * literals: those are C99-only (not C++) and MSVC warns about compound
+ * literals with non-constant members (C4204). */
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#  define SPOOL__INLINE static __inline
+#else
+#  define SPOOL__INLINE static inline
+#endif
+
+SPOOL__INLINE spool_color spool__mkcolor(uint8_t k, uint8_t i, uint8_t r, uint8_t g,
+                                         uint8_t b) {
+    spool_color c;
+    c.kind = k; c.index = i; c.r = r; c.g = g; c.b = b;
     return c;
 }
-static inline spool_style spool__mkstyle(void) {
-    spool_style s = {}; return s;
+SPOOL__INLINE spool_style spool__mkstyle(void) {
+    spool_style s = {{0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}, 0};
+    return s;
 }
-#  define SPOOL__COLOR(k, i, r, g, b) spool__mkcolor(k, i, r, g, b)
-#  define SPOOL_STYLE_DEFAULT spool__mkstyle()
-#else
-#  define SPOOL__COLOR(k, i, r, g, b) \
-    ((spool_color){(uint8_t)(k), (uint8_t)(i), (uint8_t)(r), (uint8_t)(g), (uint8_t)(b)})
-#  define SPOOL_STYLE_DEFAULT ((spool_style){{0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}, 0})
-#endif
+#define SPOOL__COLOR(k, i, r, g, b) \
+    spool__mkcolor((uint8_t)(k), (uint8_t)(i), (uint8_t)(r), (uint8_t)(g), (uint8_t)(b))
+/* The default look: terminal colors, no attributes. */
+#define SPOOL_STYLE_DEFAULT spool__mkstyle()
 
 #define SPOOL_COLOR_DEFAULT SPOOL__COLOR(SPOOL__COLOR_DEFAULT, 0, 0, 0, 0)
 #define SPOOL_INDEX(n)      SPOOL__COLOR(SPOOL__COLOR_INDEX, (n), 0, 0, 0)
@@ -313,12 +320,12 @@ spool_msg spool_user_msg(int kind, void *ptr, void (*free_fn)(void *ptr));
 spool_msg spool_user_int(int kind, int64_t i);
 spool_msg spool_user_double(int kind, double d);
 
-#ifdef __cplusplus
-static inline spool_cmd spool__mkcmd(void) { spool_cmd c = {}; return c; }
-#  define SPOOL_NONE spool__mkcmd()
-#else
-#  define SPOOL_NONE ((spool_cmd){0, 0, 0, 0, 0, 0, 0, 0})
-#endif
+SPOOL__INLINE spool_cmd spool__mkcmd(void) {
+    spool_cmd c = {0, 0, 0, 0, 0, 0, 0, 0};
+    return c;
+}
+/* "Nothing to do." */
+#define SPOOL_NONE spool__mkcmd()
 
 /* ---- Programs -------------------------------------------------------------
  *
@@ -359,24 +366,23 @@ typedef struct {
         view((const T *)m, f);                                                 \
     }
 
-#ifdef __cplusplus
-static inline spool_program spool__mkprogram(void *m,
-                                             spool_cmd (*u)(void *, spool_msg),
+SPOOL__INLINE spool_program spool__mkprogram(void *m, spool_cmd (*u)(void *, spool_msg),
                                              void (*v)(const void *, spool_frame *)) {
-    spool_program p; p.model = m; p.update = u; p.view = v; return p;
+    spool_program p;
+    p.model = m; p.update = u; p.view = v;
+    return p;
 }
-#  define SPOOL_PROGRAM(model, update, view) \
+/* A spool_program value for a model and functions passed to SPOOL_DEFINE:
+ *     spool_program p = SPOOL_PROGRAM(&model, update, view); */
+#define SPOOL_PROGRAM(model, update, view) \
     spool__mkprogram((void *)(model), update##_spool__thunk, view##_spool__thunk)
-#else
-/* A spool_program value for a model and functions passed to SPOOL_DEFINE. */
-#  define SPOOL_PROGRAM(model, update, view) \
-    ((spool_program){(void *)(model), update##_spool__thunk, view##_spool__thunk})
-#endif
 
 /* Runs the program in the terminal until it quits. Returns SPOOL_OK or an
  * SPOOL_ERR_* code. */
 int spool_run(const spool_program *p);
-#define SPOOL_RUN(model, update, view) spool_run(&SPOOL_PROGRAM(model, update, view))
+
+SPOOL__INLINE int spool__run_value(spool_program p) { return spool_run(&p); }
+#define SPOOL_RUN(model, update, view) spool__run_value(SPOOL_PROGRAM(model, update, view))
 
 enum { SPOOL_OK = 0, SPOOL_ERR_NOT_TTY = 1, SPOOL_ERR_IO = 2, SPOOL_ERR_NOMEM = 3 };
 
@@ -800,8 +806,8 @@ struct spool__grid {
 static const spool_cell spool__blank_cell = {" ", 1, {{0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}, 0}};
 
 SPOOL__FN void spool__grid_clear(spool__grid *g) {
-    int i;
-    for (i = 0; i < g->w * g->h; i++) g->cells[i] = spool__blank_cell;
+    size_t i, n = (size_t)g->w * (size_t)g->h;
+    for (i = 0; i < n; i++) g->cells[i] = spool__blank_cell;
 }
 
 /* Returns 0 on success, -1 when out of memory (the grid is then 0x0). */
@@ -809,6 +815,16 @@ SPOOL__FN int spool__grid_resize(spool__grid *g, int w, int h) {
     spool_cell *cells = NULL;
     if (w < 0) w = 0;
     if (h < 0) h = 0;
+    /* Refuse sizes whose cell count overflows (int or size_t): they could
+     * never be allocated anyway, and the multiplication would wrap. */
+    if (w > 0 && h > 0 &&
+        ((long long)w * (long long)h > 2147483647LL ||
+         (size_t)w > (size_t)-1 / sizeof(spool_cell) / (size_t)h)) {
+        SPOOL_FREE(g->cells);
+        g->cells = NULL;
+        g->w = g->h = 0;
+        return -1;
+    }
     if (w > 0 && h > 0) {
         cells = (spool_cell *)SPOOL_REALLOC(g->cells, sizeof(spool_cell) * (size_t)w * (size_t)h);
         if (!cells) {
@@ -914,12 +930,12 @@ static void spool__put_cell(spool__grid *g, int ax, int ay, const char *bytes,
         if (t->width == 0 && ax + i > 0) {
             /* hitting a continuation: blank its lead (to the left) */
             spool_cell *lead = spool__cell_at(g, ax + i - 1, ay);
-            if (i == 0) { lead->width = 1; strcpy(lead->text, " "); }
+            if (i == 0) { lead->width = 1; lead->text[0] = ' '; lead->text[1] = '\0'; }
         }
         if (t->width == 2 && ax + i + 1 < g->w) {
             /* hitting a lead: blank its continuation (to the right) */
             spool_cell *cont = spool__cell_at(g, ax + i + 1, ay);
-            if (i == width - 1) { cont->width = 1; strcpy(cont->text, " "); }
+            if (i == width - 1) { cont->width = 1; cont->text[0] = ' '; cont->text[1] = '\0'; }
         }
     }
     memcpy(c->text, bytes, n);
@@ -1691,7 +1707,9 @@ void spool_headless_free(spool_headless *h) {
  *   ESC[?25l / h     hide / show the cursor
  *   ESC[2J ESC[H     clear the screen, move the cursor home */
 #define SPOOL__ENTER_SEQ "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H"
-#define SPOOL__LEAVE_SEQ "\x1b[0m\x1b[?25h\x1b[?1049l"
+/* ESC[?2026l first: if we are interrupted in the middle of a frame, the
+ * terminal must not stay frozen in "synchronized output" mode. */
+#define SPOOL__LEAVE_SEQ "\x1b[?2026l\x1b[0m\x1b[?25h\x1b[?1049l"
 
 typedef struct spool__term {
     int in_fd, out_fd;
@@ -1769,16 +1787,34 @@ static void spool__wake(void) {
 
 static void spool__on_fatal(int sig) {
     spool__term *t = spool__active_term;
+    struct sigaction mine;
+    sigset_t set;
     size_t i;
+    int idx = -1;
     if (t) {
         spool__active_term = NULL;
         spool__tty_restore(t);
     }
     /* Put back the previous handler and re-raise, so the process ends the
-     * way it would have without us (exit status, core dump...). */
+     * way it would have without us (exit status, core dump...). The signal
+     * is blocked while we run, so unblock it to have it delivered now. */
     for (i = 0; i < SPOOL__NFATAL; i++)
-        if (spool__fatal_signals[i] == sig) sigaction(sig, &spool__old_fatal[i], NULL);
+        if (spool__fatal_signals[i] == sig) idx = (int)i;
+    if (idx >= 0) sigaction(sig, &spool__old_fatal[idx], &mine);
+    sigemptyset(&set);
+    sigaddset(&set, sig);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
     raise(sig);
+    /* Still alive: the program had its own handler and chose to continue.
+     * Take the terminal back so it isn't left in a broken state. */
+    if (idx >= 0) sigaction(sig, &mine, NULL);
+    if (t) {
+        spool__active_term = t;
+        spool__tty_raw_on(t);
+        spool__sig_redraw = 1;
+        spool__sig_resized = 1;
+        spool__wake();
+    }
 }
 
 static void spool__on_winch(int sig) {
@@ -1832,6 +1868,8 @@ static void spool__install(int sig, void (*fn)(int), struct sigaction *old) {
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
     sigaction(sig, &sa, old);
+    /* A signal the program ignores (e.g. SIGHUP under nohup) stays ignored. */
+    if (!(old->sa_flags & SA_SIGINFO) && old->sa_handler == SIG_IGN) sigaction(sig, old, NULL);
 }
 
 static void spool__restore_handlers(void) {
@@ -1998,7 +2036,9 @@ SPOOL__FN size_t spool__utf16_to_utf8(uint16_t unit, uint16_t *pending_high, cha
 #endif
 
 #define SPOOL__ENTER_SEQ "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H"
-#define SPOOL__LEAVE_SEQ "\x1b[0m\x1b[?25h\x1b[?1049l"
+/* ESC[?2026l first: if we are interrupted in the middle of a frame, the
+ * terminal must not stay frozen in "synchronized output" mode. */
+#define SPOOL__LEAVE_SEQ "\x1b[?2026l\x1b[0m\x1b[?25h\x1b[?1049l"
 
 /* Since Windows 10 the console understands the same escape sequences as
  * Unix terminals (ENABLE_VIRTUAL_TERMINAL_PROCESSING), and with
@@ -2163,6 +2203,18 @@ SPOOL__FN uint64_t spool__now_ms(void) {
 #define SPOOL__ESC_TIMEOUT_MS 50 /* how long a lone ESC waits for the rest */
 #define SPOOL__FRAME_MS 16       /* at most ~60 renders per second */
 
+/* getenv without MSVC's "unsafe function" warning (C4996): we only read. */
+static const char *spool__getenv(const char *name) {
+#ifdef _MSC_VER
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#endif
+    return getenv(name);
+#ifdef _MSC_VER
+#  pragma warning(pop)
+#endif
+}
+
 static long spool__min_timeout(long a, long b) {
     if (a < 0) return b;
     if (b < 0) return a;
@@ -2208,9 +2260,9 @@ int spool_run(const spool_program *p) {
     if (rc != SPOOL_OK) return rc;
     spool__term_size(&term, &w, &h);
 #ifdef _WIN32
-    mode = spool__detect_color_mode(getenv("NO_COLOR"), "truecolor", NULL);
+    mode = spool__detect_color_mode(spool__getenv("NO_COLOR"), "truecolor", NULL);
 #else
-    mode = spool__detect_color_mode(getenv("NO_COLOR"), getenv("COLORTERM"), getenv("TERM"));
+    mode = spool__detect_color_mode(spool__getenv("NO_COLOR"), spool__getenv("COLORTERM"), spool__getenv("TERM"));
 #endif
     if (spool__engine_init(&engine, p, w, h) != 0) {
         spool__term_leave(&term);

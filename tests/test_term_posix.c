@@ -124,7 +124,12 @@ TEST(test_sigterm_restores) {
         raise(SIGTERM);
         _exit(4); /* not reached: SIGTERM must still kill us */
     }
-    drain_master();
+    {
+        const char *out = drain_master();
+        CHECK(strstr(out, "\x1b[?2026l") != NULL); /* ends synchronized output */
+        CHECK(strstr(out, "\x1b[?25h") != NULL);
+        CHECK(strstr(out, "\x1b[?1049l") != NULL);
+    }
     waitpid(pid, &status, 0);
     CHECK(WIFSIGNALED(status));
     if (WIFSIGNALED(status)) CHECK_EQ_INT(WTERMSIG(status), SIGTERM);
@@ -134,7 +139,65 @@ TEST(test_sigterm_restores) {
     close_pty();
 }
 
+static volatile sig_atomic_t user_handler_ran = 0;
+static void user_handler(int sig) { (void)sig; user_handler_ran = 1; }
+
+/* Child helper: is the pty still in raw mode? */
+static int still_raw(void) {
+    struct termios t;
+    tcgetattr(slave_fd, &t);
+    return !(t.c_lflag & ECHO) && !(t.c_lflag & ICANON);
+}
+
+TEST(test_ignored_signal_stays_ignored) {
+    /* Under nohup SIGHUP is ignored: spool must not turn it into "restore
+     * the terminal and keep running in a broken state". */
+    pid_t pid;
+    int status = 0;
+    open_pty();
+    pid = fork();
+    if (pid == 0) {
+        spool__term t;
+        signal(SIGHUP, SIG_IGN);
+        if (spool__term_enter(&t, slave_fd, slave_fd) != SPOOL_OK) _exit(3);
+        raise(SIGHUP);
+        _exit(still_raw() && spool__active_term == &t ? 0 : 5);
+    }
+    drain_master();
+    waitpid(pid, &status, 0);
+    CHECK(WIFEXITED(status));
+    if (WIFEXITED(status)) CHECK_EQ_INT(WEXITSTATUS(status), 0);
+    close_pty();
+}
+
+TEST(test_user_handler_runs_and_terminal_recovers) {
+    /* The program's own SIGTERM handler runs; since it doesn't exit, spool
+     * takes the terminal back afterwards. */
+    pid_t pid;
+    int status = 0;
+    open_pty();
+    pid = fork();
+    if (pid == 0) {
+        spool__term t;
+        signal(SIGTERM, user_handler);
+        if (spool__term_enter(&t, slave_fd, slave_fd) != SPOOL_OK) _exit(3);
+        raise(SIGTERM);
+        if (!user_handler_ran) _exit(6);
+        if (!still_raw()) _exit(7);
+        if (spool__active_term != &t) _exit(8);
+        raise(SIGTERM); /* still handled: spool's handler was re-installed */
+        _exit(spool__term_take_redraw(&t) ? 0 : 9);
+    }
+    drain_master();
+    waitpid(pid, &status, 0);
+    CHECK(WIFEXITED(status));
+    if (WIFEXITED(status)) CHECK_EQ_INT(WEXITSTATUS(status), 0);
+    close_pty();
+}
+
 int main(void) {
+    RUN(test_ignored_signal_stays_ignored);
+    RUN(test_user_handler_runs_and_terminal_recovers);
     RUN(test_enter_leave);
     RUN(test_not_tty);
     RUN(test_read_and_size);

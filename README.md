@@ -115,7 +115,8 @@ Control characters (including ESC) in printed text are dropped, so data you disp
 
 ```c
 Model m = {0};
-spool_headless *h = spool_headless_new(&SPOOL_PROGRAM(&m, update, view), 40, 10);
+spool_program p = SPOOL_PROGRAM(&m, update, view);
+spool_headless *h = spool_headless_new(&p, 40, 10);
 
 spool_headless_send(h, spool_key_msg(SPOOL_KEY_UP, 0));
 spool_headless_advance(h, 1000);               /* move the clock: timers fire */
