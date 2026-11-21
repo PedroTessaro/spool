@@ -1,8 +1,8 @@
 # spool
 
-**Terminal user interfaces in C, the Elm way.** spool is a single-header C99 library for building TUIs on Linux, macOS and Windows 10+, inspired by Go's [Bubble Tea](https://github.com/charmbracelet/bubbletea).
+A single-header C99 library for writing terminal UIs on Linux, macOS and Windows 10+. The design follows the Elm architecture, like Go's [Bubble Tea](https://github.com/charmbracelet/bubbletea).
 
-You describe your program as a **model**, an **update** function that reacts to messages, and a **view** function that draws the model. spool owns the terminal, the event loop and an efficient cell-based renderer.
+A program is a model, an `update` function that reacts to messages, and a `view` function that draws the model. spool takes care of the terminal, the event loop and redrawing the screen.
 
 ```c
 #define SPOOL_IMPLEMENTATION
@@ -38,16 +38,15 @@ cc -std=c99 counter.c -o counter && ./counter
 
 ## Features
 
-- **One file, no dependencies.** Drop `spool.h` into your project. It needs only libc and the OS.
-- **Portable.** POSIX terminals (Linux, macOS, BSD) and the Windows 10+ console, from the same code.
-- **Cell-based diff renderer.** Only the cells that changed are sent to the terminal, wrapped in synchronized output so frames never flicker.
-- **Type-safe callbacks.** Write `update` and `view` with your real model type. `SPOOL_DEFINE` generates the `void *` glue, and the compiler checks the signatures.
-- **No memory juggling.** `view` draws into a frame owned by spool, so there is nothing to free.
-- **Unicode-aware.** UTF-8 everywhere, wide characters (CJK, emoji) and combining marks.
-- **Colors that adapt.** 16, 256 or 24-bit colors, detected from the environment and downgraded automatically. `NO_COLOR` is respected.
-- **Safe terminal handling.** The terminal is restored on normal exit, on signals (`SIGTERM`, `SIGINT`, crashes, best effort), after suspend/resume, and when a Windows console is closed.
-- **Testable.** A headless backend runs your program in memory, so you can unit-test `update` and `view` without a terminal.
-- **C++ friendly.** The header compiles as C++ too.
+- Just `spool.h`, no dependencies beyond libc and the OS. Works with POSIX terminals (Linux, macOS, BSD) and the Windows 10+ console.
+- The renderer keeps the previous frame and only writes the cells that changed, inside a synchronized-output block to avoid flicker.
+- `update` and `view` take your real model type. `SPOOL_DEFINE` generates the `void *` wrappers, so the compiler still checks the signatures.
+- `view` draws into a frame that spool owns; there is nothing to allocate or free there.
+- UTF-8 throughout, including wide characters (CJK, emoji) and combining marks.
+- 16, 256 or 24-bit color, detected from the environment and downgraded when needed. `NO_COLOR` is respected.
+- The terminal is restored on normal exit, on `SIGTERM`/`SIGINT`, on crashes (best effort), after suspend/resume, and when a Windows console is closed.
+- A headless backend runs a program in memory, so `update` and `view` can be unit tested without a terminal.
+- The header also compiles as C++.
 
 ## Concepts
 
@@ -88,9 +87,9 @@ static spool_msg load_file(void *path) {
 }
 ```
 
-**Ownership rule.** Once a user message reaches `update`, its pointer is yours. If it is never delivered (for example, the program quit first), spool calls the `free_fn` you passed. The same applies to a command's `data`: spool frees it after the command runs, or if it never runs. Nothing leaks silently.
+About ownership: once a user message reaches `update`, its pointer is yours. If it is never delivered (say the program quit first), spool calls the `free_fn` you passed. A command's `data` works the same way: spool frees it after the command runs, or if it never runs.
 
-> In this version commands run synchronously in the event loop. The API is designed so that a future version can run them on a background thread without changing your code.
+For now commands run synchronously inside the event loop. The API leaves room to move them to a background thread later without changing user code.
 
 ### Drawing
 
@@ -109,7 +108,7 @@ spool_frame inner = spool_frame_sub(f, area);  /* drawing here is clipped to are
 spool_fill(&inner, spool_frame_rect(&inner), background_style);
 ```
 
-Control characters (including ESC) in printed text are dropped, so data you display can never inject escape sequences into the terminal.
+Control characters (ESC included) are dropped from printed text, so displayed data can't inject escape sequences.
 
 ## Testing your program
 
@@ -140,7 +139,7 @@ On GCC and Clang the tests are built with AddressSanitizer and UndefinedBehavior
 
 ## Notes
 
-- In the file that defines `SPOOL_IMPLEMENTATION`, include `spool.h` **before any other header**: it enables the POSIX features it needs.
+- In the file that defines `SPOOL_IMPLEMENTATION`, include `spool.h` before any other header, since it enables the POSIX features it needs.
 - Override the allocator by defining `SPOOL_MALLOC`, `SPOOL_REALLOC` and `SPOOL_FREE` before including.
 - In raw mode Ctrl+Z arrives as a key (`'z'` + `SPOOL_MOD_CTRL`). A `SIGTSTP` sent from outside (`kill -TSTP`) suspends cleanly and the screen is repainted on resume.
 - Requires Windows 10 or newer (virtual terminal sequences in the console).
