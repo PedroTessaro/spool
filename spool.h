@@ -200,6 +200,41 @@ const spool_cell *spool_frame_cell(const spool_frame *f, int x, int y);
  * removed) and returns its length. Mostly useful in tests. */
 size_t spool_frame_line(const spool_frame *f, int y, char *out, size_t cap);
 
+/* ---- Layout -----------------------------------------------------------------
+ *
+ * Layout works by cutting rectangles. Each spool_cut_* function takes a piece
+ * off one side of *r, shrinks *r to what is left and returns the piece:
+ *
+ *     spool_rect r = spool_frame_rect(f);
+ *     spool_rect header = spool_cut_top(&r, 1);
+ *     spool_rect status = spool_cut_bottom(&r, 1);
+ *     spool_rect side   = spool_cut_left(&r, spool_pct(r.w, 30));
+ *     ... r is now the main area ...
+ *
+ * Sizes are clamped to what is available, so asking for too much returns all
+ * of it (and leaves *r empty) instead of failing. Nothing here allocates. */
+
+spool_rect spool_cut_top(spool_rect *r, int n);
+spool_rect spool_cut_bottom(spool_rect *r, int n);
+spool_rect spool_cut_left(spool_rect *r, int n);
+spool_rect spool_cut_right(spool_rect *r, int n);
+
+/* pct percent of total, rounded down (pct clamped to 0..100). */
+int spool_pct(int total, int pct);
+
+/* Splits r into n rows (or columns) of equal size and writes them to out,
+ * which must have room for n rects. When the size does not divide evenly,
+ * the first parts get one extra row/column each. */
+void spool_split_rows(spool_rect r, int n, spool_rect *out);
+void spool_split_cols(spool_rect r, int n, spool_rect *out);
+
+/* r shrunk by a different amount on each side (CSS order). Negative values
+ * count as zero. */
+spool_rect spool_rect_pad(spool_rect r, int top, int right, int bottom, int left);
+
+/* A w x h rect centered in r (w and h are clamped to r's size). */
+spool_rect spool_rect_center(spool_rect r, int w, int h);
+
 /* ---- Messages ---------------------------------------------------------------
  *
  * Everything that happens (a key press, a resize, a timer, the result of a
@@ -1057,6 +1092,114 @@ size_t spool_frame_line(const spool_frame *f, int y, char *out, size_t cap) {
     while (len > 0 && out[len - 1] == ' ') len--;
     out[len] = '\0';
     return len;
+}
+
+/* ======================================================================== */
+/*  Layout                                                                  */
+/* ======================================================================== */
+
+/* n limited to [0, avail]. avail itself may be negative in a hand-made rect,
+ * which counts as zero. */
+static int spool__nonneg(int v) { return v < 0 ? 0 : v; }
+
+static int spool__clamp_size(int n, int avail) {
+    if (avail < 0) avail = 0;
+    if (n < 0) return 0;
+    return n > avail ? avail : n;
+}
+
+spool_rect spool_cut_top(spool_rect *r, int n) {
+    spool_rect piece = *r;
+    n = spool__clamp_size(n, r->h);
+    piece.h = n;
+    r->y = spool__clamp_int((long long)r->y + n);
+    r->h = spool__nonneg(r->h) - n;
+    return piece;
+}
+
+spool_rect spool_cut_bottom(spool_rect *r, int n) {
+    spool_rect piece = *r;
+    n = spool__clamp_size(n, r->h);
+    r->h = spool__nonneg(r->h) - n;
+    piece.y = spool__clamp_int((long long)r->y + r->h);
+    piece.h = n;
+    return piece;
+}
+
+spool_rect spool_cut_left(spool_rect *r, int n) {
+    spool_rect piece = *r;
+    n = spool__clamp_size(n, r->w);
+    piece.w = n;
+    r->x = spool__clamp_int((long long)r->x + n);
+    r->w = spool__nonneg(r->w) - n;
+    return piece;
+}
+
+spool_rect spool_cut_right(spool_rect *r, int n) {
+    spool_rect piece = *r;
+    n = spool__clamp_size(n, r->w);
+    r->w = spool__nonneg(r->w) - n;
+    piece.x = spool__clamp_int((long long)r->x + r->w);
+    piece.w = n;
+    return piece;
+}
+
+int spool_pct(int total, int pct) {
+    if (total <= 0 || pct <= 0) return 0;
+    if (pct > 100) pct = 100;
+    return (int)((long long)total * pct / 100);
+}
+
+/* Shared by split_rows/split_cols: pos/size are the axis being divided. */
+static void spool__split(spool_rect r, int n, spool_rect *out, int rows) {
+    int size = rows ? r.h : r.w, i, base, extra;
+    long long pos = rows ? r.y : r.x;
+    if (n <= 0) return;
+    if (size < 0) size = 0;
+    base = size / n;
+    extra = size % n;
+    for (i = 0; i < n; i++) {
+        int part = base + (i < extra ? 1 : 0);
+        out[i] = r;
+        if (rows) {
+            out[i].y = spool__clamp_int(pos);
+            out[i].h = part;
+        } else {
+            out[i].x = spool__clamp_int(pos);
+            out[i].w = part;
+        }
+        pos += part;
+    }
+}
+
+void spool_split_rows(spool_rect r, int n, spool_rect *out) { spool__split(r, n, out, 1); }
+void spool_split_cols(spool_rect r, int n, spool_rect *out) { spool__split(r, n, out, 0); }
+
+spool_rect spool_rect_pad(spool_rect r, int top, int right, int bottom, int left) {
+    long long w, h;
+    if (top < 0) top = 0;
+    if (right < 0) right = 0;
+    if (bottom < 0) bottom = 0;
+    if (left < 0) left = 0;
+    w = (long long)r.w - left - right;
+    h = (long long)r.h - top - bottom;
+    r.x = spool__clamp_int((long long)r.x + left);
+    r.y = spool__clamp_int((long long)r.y + top);
+    r.w = w < 0 ? 0 : (int)w;
+    r.h = h < 0 ? 0 : (int)h;
+    return r;
+}
+
+spool_rect spool_rect_center(spool_rect r, int w, int h) {
+    spool_rect c;
+    w = spool__clamp_size(w, r.w);
+    h = spool__clamp_size(h, r.h);
+    /* Odd slack goes right/bottom: the left offset rounds down. */
+    c.x = spool__clamp_int((long long)r.x + (spool__nonneg(r.w) - w) / 2);
+    c.y = spool__clamp_int((long long)r.y + (spool__nonneg(r.h) - h) / 2);
+    c.w = w;
+    c.h = h;
+    return c;
 }
 
 /* ======================================================================== */
