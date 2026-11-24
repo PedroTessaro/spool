@@ -235,6 +235,25 @@ spool_rect spool_rect_pad(spool_rect r, int top, int right, int bottom, int left
 /* A w x h rect centered in r (w and h are clamped to r's size). */
 spool_rect spool_rect_center(spool_rect r, int w, int h);
 
+/* ---- Text -------------------------------------------------------------------
+ *
+ * spool_text draws a paragraph inside a rect: it wraps at spaces, honors
+ * '\n', breaks words that are wider than the rect, and aligns every line.
+ * Widths are in terminal columns, so CJK characters count as 2. */
+
+typedef enum { SPOOL_ALIGN_LEFT, SPOOL_ALIGN_CENTER, SPOOL_ALIGN_RIGHT } spool_align;
+
+/* Width in columns of the widest line of text. */
+int spool_text_width(const char *text);
+
+/* How many lines text needs when wrapped to width (0 if width <= 0). */
+int spool_text_lines(const char *text, int width);
+
+/* Draws text wrapped and aligned inside r. Lines that don't fit in r's height
+ * are not drawn, but the return value counts them all, so you can tell how
+ * much room was missing. */
+int spool_text(spool_frame *f, spool_rect r, spool_style s, spool_align a, const char *text);
+
 /* ---- Messages ---------------------------------------------------------------
  *
  * Everything that happens (a key press, a resize, a timer, the result of a
@@ -989,9 +1008,12 @@ static int spool__is_control(uint32_t cp) {
     return cp < 0x20 || (cp >= 0x7F && cp < 0xA0);
 }
 
-int spool_print_styled(spool_frame *f, int x, int y, spool_style s, const char *text) {
+/* spool_print_styled for the first len bytes of text (which need not be
+ * NUL-terminated), so wrapped text can be drawn without copying lines. */
+static int spool__print_n(spool_frame *f, int x, int y, spool_style s,
+                          const char *text, size_t len) {
     const spool_rect clip = f->clip;
-    size_t len = strlen(text), i = 0;
+    size_t i = 0;
     /* Positions are long long: x + width must not overflow even when the
      * caller passes something like INT_MAX. */
     long long cx = x, cy = y;
@@ -1048,6 +1070,10 @@ int spool_print_styled(spool_frame *f, int x, int y, spool_style s, const char *
         cx += w;
     }
     return advanced;
+}
+
+int spool_print_styled(spool_frame *f, int x, int y, spool_style s, const char *text) {
+    return spool__print_n(f, x, y, s, text, strlen(text));
 }
 
 int spool_print(spool_frame *f, int x, int y, const char *text) {
@@ -1200,6 +1226,180 @@ spool_rect spool_rect_center(spool_rect r, int w, int h) {
     c.w = w;
     c.h = h;
     return c;
+}
+
+/* ======================================================================== */
+/*  Text: wrapping and alignment                                            */
+/* ======================================================================== */
+
+/* Called once per wrapped line with the bytes [start, start + len) of the
+ * original text and their width in columns. */
+typedef void (*spool__line_fn)(void *ctx, int index, const char *start, size_t len, int width);
+
+typedef struct {
+    const char *p;   /* paragraph being wrapped */
+    int width;       /* available columns */
+    spool__line_fn cb;
+    void *ctx;
+    int lines;       /* lines emitted so far, over the whole text */
+    size_t start, end; /* current line: bytes [start, end) of p */
+    int line_w;
+    int has;         /* does the current line hold anything yet? */
+} spool__wrapper;
+
+static void spool__wrap_emit(spool__wrapper *w) {
+    if (w->cb) w->cb(w->ctx, w->lines, w->p + w->start, w->end - w->start, w->line_w);
+    w->lines++;
+    w->has = 0;
+    w->line_w = 0;
+}
+
+/* Width of the character at p[i] (control characters count as 0, since
+ * drawing drops them); stores its byte length in *n. */
+static int spool__char_at(const char *p, size_t i, size_t len, size_t *n) {
+    uint32_t cp;
+    *n = spool_utf8_decode(p + i, len - i, &cp);
+    return spool_char_width(cp);
+}
+
+/* Wraps one paragraph (no '\n' inside). Words go on the current line while
+ * they fit; the spaces where a line breaks are dropped. A word wider than the
+ * whole width is broken between characters, and a wide character never
+ * straddles the edge. Spaces at the very start of the paragraph are kept, so
+ * indentation survives. */
+static void spool__wrap_paragraph(spool__wrapper *w, const char *p, size_t n) {
+    size_t pos = 0;
+    int first = 1; /* still on the paragraph's first line? */
+    int emitted_before = w->lines;
+    w->p = p;
+    w->has = 0;
+    w->line_w = 0;
+    w->start = w->end = 0;
+    while (pos < n) {
+        size_t sp_start = pos, w_start, cn;
+        int sp_w = 0, word_w = 0;
+        while (pos < n && p[pos] == ' ') { pos++; sp_w++; }
+        if (pos >= n) break; /* trailing spaces are dropped */
+        w_start = pos;
+        while (pos < n && p[pos] != ' ') {
+            word_w += spool__char_at(p, pos, n, &cn);
+            pos += cn;
+        }
+        if (w->has) {
+            if ((long long)w->line_w + sp_w + word_w <= w->width) {
+                w->end = pos;
+                w->line_w += sp_w + word_w;
+                continue;
+            }
+            spool__wrap_emit(w);
+            first = 0;
+        }
+        /* The current line is empty here. */
+        if (first && sp_w > 0 && (long long)sp_w + word_w <= w->width) {
+            w->start = sp_start;
+            w->end = pos;
+            w->line_w = sp_w + word_w;
+            w->has = 1;
+        } else if (word_w <= w->width) {
+            w->start = w_start;
+            w->end = pos;
+            w->line_w = word_w;
+            w->has = 1;
+        } else {
+            /* Too long for any line: break it between characters. */
+            size_t i = w_start;
+            while (i < pos) {
+                int cw = spool__char_at(p, i, n, &cn);
+                if (w->has && w->line_w + cw > w->width) {
+                    spool__wrap_emit(w);
+                    first = 0;
+                }
+                if (!w->has) {
+                    w->start = i;
+                    w->has = 1;
+                }
+                w->end = i + cn;
+                w->line_w += cw;
+                i += cn;
+            }
+        }
+        first = 0;
+    }
+    /* Flush the last line; an empty paragraph still takes one line. */
+    if (w->has || w->lines == emitted_before) spool__wrap_emit(w);
+}
+
+/* Splits text into paragraphs at '\n' and wraps each one. A final '\n' does
+ * not start an extra empty line. Returns the total line count. */
+static int spool__wrap(const char *text, int width, spool__line_fn cb, void *ctx) {
+    spool__wrapper w;
+    size_t len = strlen(text), i = 0;
+    if (width <= 0 || len == 0) return 0;
+    memset(&w, 0, sizeof w);
+    w.width = width;
+    w.cb = cb;
+    w.ctx = ctx;
+    for (;;) {
+        const char *nl = (const char *)memchr(text + i, '\n', len - i);
+        size_t end = nl ? (size_t)(nl - text) : len;
+        spool__wrap_paragraph(&w, text + i, end - i);
+        if (!nl || end + 1 >= len) break;
+        i = end + 1;
+    }
+    return w.lines;
+}
+
+int spool_text_width(const char *text) {
+    size_t len = strlen(text), i = 0, n;
+    int best = 0, cur = 0;
+    while (i < len) {
+        if (text[i] == '\n') {
+            cur = 0;
+            i++;
+            continue;
+        }
+        cur += spool__char_at(text, i, len, &n);
+        if (cur > best) best = cur;
+        i += n;
+    }
+    return best;
+}
+
+int spool_text_lines(const char *text, int width) {
+    return spool__wrap(text, width, NULL, NULL);
+}
+
+typedef struct {
+    spool_frame area; /* the target rect, clipped to the frame */
+    int ox, oy;       /* where r's origin is inside area (negative if clipped) */
+    int width, height; /* r's full size, for alignment and the row limit */
+    spool_style style;
+    spool_align align;
+} spool__text_ctx;
+
+static void spool__text_line(void *ctx, int index, const char *start, size_t len, int width) {
+    spool__text_ctx *t = (spool__text_ctx *)ctx;
+    int x = 0, slack = t->width - width;
+    if (index >= t->height) return;
+    if (slack < 0) slack = 0;
+    /* Centered text puts the odd column of slack on the right. */
+    if (t->align == SPOOL_ALIGN_CENTER) x = slack / 2;
+    else if (t->align == SPOOL_ALIGN_RIGHT) x = slack;
+    spool__print_n(&t->area, t->ox + x, t->oy + index, t->style, start, len);
+}
+
+int spool_text(spool_frame *f, spool_rect r, spool_style s, spool_align a, const char *text) {
+    spool__text_ctx t;
+    t.area = spool_frame_sub(f, r);
+    /* The sub-frame starts where r becomes visible; when r sticks out above
+     * or left of the frame, rows and columns must shift to stay in place. */
+    t.ox = spool__clamp_int((long long)f->clip.x + r.x - t.area.clip.x);
+    t.oy = spool__clamp_int((long long)f->clip.y + r.y - t.area.clip.y);
+    t.width = r.w;
+    t.height = r.h;
+    t.style = s;
+    t.align = a;
+    return spool__wrap(text, r.w, spool__text_line, &t);
 }
 
 /* ======================================================================== */
