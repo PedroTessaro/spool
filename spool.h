@@ -235,6 +235,23 @@ spool_rect spool_rect_pad(spool_rect r, int top, int right, int bottom, int left
 /* A w x h rect centered in r (w and h are clamped to r's size). */
 spool_rect spool_rect_center(spool_rect r, int w, int h);
 
+/* ---- Boxes ------------------------------------------------------------------ */
+
+typedef enum {
+    SPOOL_BORDER_SINGLE,  /* ┌─┐ */
+    SPOOL_BORDER_ROUNDED, /* ╭─╮ */
+    SPOOL_BORDER_DOUBLE,  /* ╔═╗ */
+    SPOOL_BORDER_THICK,   /* ┏━┓ */
+    SPOOL_BORDER_ASCII    /* +-+ for terminals or fonts without box drawing */
+} spool_border;
+
+/* Draws a border around the edge of r and returns the area inside it. The
+ * inside is left untouched (call spool_fill first for a background). title
+ * may be NULL; it sits on the top edge and is cut to fit. Boxes smaller than
+ * 2x2 draw nothing. */
+spool_rect spool_box(spool_frame *f, spool_rect r, spool_border b, spool_style s,
+                     const char *title);
+
 /* ---- Text -------------------------------------------------------------------
  *
  * spool_text draws a paragraph inside a rect: it wraps at spaces, honors
@@ -1228,6 +1245,17 @@ spool_rect spool_rect_center(spool_rect r, int w, int h) {
     return c;
 }
 
+/* Prints len bytes of text at (x, y) relative to r, clipped to r. When r
+ * sticks out of the frame, its sub-frame starts where r becomes visible, so
+ * positions are shifted to keep the text where r says it is. */
+static void spool__print_in(spool_frame *f, spool_rect r, long long x, long long y,
+                            spool_style s, const char *text, size_t len) {
+    spool_frame area = spool_frame_sub(f, r);
+    long long ox = (long long)f->clip.x + r.x - area.clip.x;
+    long long oy = (long long)f->clip.y + r.y - area.clip.y;
+    spool__print_n(&area, spool__clamp_int(ox + x), spool__clamp_int(oy + y), s, text, len);
+}
+
 /* ======================================================================== */
 /*  Text: wrapping and alignment                                            */
 /* ======================================================================== */
@@ -1370,36 +1398,107 @@ int spool_text_lines(const char *text, int width) {
 }
 
 typedef struct {
-    spool_frame area; /* the target rect, clipped to the frame */
-    int ox, oy;       /* where r's origin is inside area (negative if clipped) */
-    int width, height; /* r's full size, for alignment and the row limit */
+    spool_frame *f;
+    spool_rect r;
     spool_style style;
     spool_align align;
 } spool__text_ctx;
 
 static void spool__text_line(void *ctx, int index, const char *start, size_t len, int width) {
     spool__text_ctx *t = (spool__text_ctx *)ctx;
-    int x = 0, slack = t->width - width;
-    if (index >= t->height) return;
+    int x = 0, slack = t->r.w - width;
+    if (index >= t->r.h) return;
     if (slack < 0) slack = 0;
     /* Centered text puts the odd column of slack on the right. */
     if (t->align == SPOOL_ALIGN_CENTER) x = slack / 2;
     else if (t->align == SPOOL_ALIGN_RIGHT) x = slack;
-    spool__print_n(&t->area, t->ox + x, t->oy + index, t->style, start, len);
+    spool__print_in(t->f, t->r, x, index, t->style, start, len);
 }
 
 int spool_text(spool_frame *f, spool_rect r, spool_style s, spool_align a, const char *text) {
     spool__text_ctx t;
-    t.area = spool_frame_sub(f, r);
-    /* The sub-frame starts where r becomes visible; when r sticks out above
-     * or left of the frame, rows and columns must shift to stay in place. */
-    t.ox = spool__clamp_int((long long)f->clip.x + r.x - t.area.clip.x);
-    t.oy = spool__clamp_int((long long)f->clip.y + r.y - t.area.clip.y);
-    t.width = r.w;
-    t.height = r.h;
+    t.f = f;
+    t.r = r;
     t.style = s;
     t.align = a;
     return spool__wrap(text, r.w, spool__text_line, &t);
+}
+
+/* ======================================================================== */
+/*  Boxes                                                                   */
+/* ======================================================================== */
+
+/* Glyphs per border kind, as explicit UTF-8 bytes so the source encoding
+ * the compiler assumes doesn't matter: top-left, top-right, bottom-left,
+ * bottom-right, horizontal, vertical. */
+static const char *const spool__borders[][6] = {
+    /* SINGLE  ┌┐└┘─│ */ {"\xE2\x94\x8C", "\xE2\x94\x90", "\xE2\x94\x94", "\xE2\x94\x98", "\xE2\x94\x80", "\xE2\x94\x82"},
+    /* ROUNDED ╭╮╰╯─│ */ {"\xE2\x95\xAD", "\xE2\x95\xAE", "\xE2\x95\xB0", "\xE2\x95\xAF", "\xE2\x94\x80", "\xE2\x94\x82"},
+    /* DOUBLE  ╔╗╚╝═║ */ {"\xE2\x95\x94", "\xE2\x95\x97", "\xE2\x95\x9A", "\xE2\x95\x9D", "\xE2\x95\x90", "\xE2\x95\x91"},
+    /* THICK   ┏┓┗┛━┃ */ {"\xE2\x94\x8F", "\xE2\x94\x93", "\xE2\x94\x97", "\xE2\x94\x9B", "\xE2\x94\x81", "\xE2\x94\x83"},
+    /* ASCII   ++++-| */ {"\x2B", "\x2B", "\x2B", "\x2B", "\x2D", "\x7C"},
+};
+
+/* Width in columns of the longest prefix of text that fits in max columns,
+ * and its length in bytes. Stops before a wide character that would not fit. */
+static int spool__fit(const char *text, int max, size_t *bytes) {
+    size_t len = strlen(text), i = 0, n;
+    int w = 0;
+    while (i < len) {
+        int cw = spool__char_at(text, i, len, &n);
+        if (text[i] == '\n' || (long long)w + cw > max) break;
+        w += cw;
+        i += n;
+    }
+    *bytes = i;
+    return w;
+}
+
+spool_rect spool_box(spool_frame *f, spool_rect r, spool_border b, spool_style s,
+                     const char *title) {
+    const char *const *g;
+    long long right = (long long)r.x + r.w - 1, bottom = (long long)r.y + r.h - 1;
+    long long i, x0, x1, y0, y1;
+    spool_rect inner = spool_rect_inset(r, 1);
+    if (r.w < 2 || r.h < 2) return inner;
+    if ((int)b < 0 || (int)b >= (int)(sizeof spool__borders / sizeof spool__borders[0]))
+        b = SPOOL_BORDER_SINGLE;
+    g = spool__borders[b];
+
+    /* Edges, then corners. Positions are long long and only the visible
+     * cells are drawn, so a huge or far-away rect costs nothing. */
+    x0 = (long long)r.x + 1 > 0 ? (long long)r.x + 1 : 0;
+    x1 = right < f->clip.w ? right : f->clip.w;
+    for (i = x0; i < x1; i++) {
+        spool_print_styled(f, (int)i, r.y, s, g[4]);
+        if (bottom < f->clip.h) spool_print_styled(f, (int)i, (int)bottom, s, g[4]);
+    }
+    y0 = (long long)r.y + 1 > 0 ? (long long)r.y + 1 : 0;
+    y1 = bottom < f->clip.h ? bottom : f->clip.h;
+    for (i = y0; i < y1; i++) {
+        spool_print_styled(f, r.x, (int)i, s, g[5]);
+        if (right < f->clip.w) spool_print_styled(f, (int)right, (int)i, s, g[5]);
+    }
+    spool_print_styled(f, r.x, r.y, s, g[0]);
+    if (right < f->clip.w) spool_print_styled(f, (int)right, r.y, s, g[1]);
+    if (bottom < f->clip.h) {
+        spool_print_styled(f, r.x, (int)bottom, s, g[2]);
+        if (right < f->clip.w) spool_print_styled(f, (int)right, (int)bottom, s, g[3]);
+    }
+
+    /* Title: "─ title ─" needs at least one character, so 7 columns. */
+    if (title && title[0] && r.w >= 7) {
+        size_t n;
+        int w = spool__fit(title, r.w - 6, &n);
+        if (w > 0) {
+            spool_rect top = r;
+            top.h = 1;
+            spool__print_in(f, top, 2, 0, s, " ", 1);
+            spool__print_in(f, top, 3, 0, s, title, n);
+            spool__print_in(f, top, 3 + w, 0, s, " ", 1);
+        }
+    }
+    return inner;
 }
 
 /* ======================================================================== */
