@@ -54,24 +54,6 @@ static spool_cmd update(Model *m, spool_msg msg) {
     return SPOOL_NONE;
 }
 
-/* A simple box border. (Phase 2 of spool will provide spool_box.) */
-static void draw_box(spool_frame *f, spool_rect r, spool_style s) {
-    int x, y;
-    if (r.w < 2 || r.h < 2) return;
-    for (x = 1; x < r.w - 1; x++) {
-        spool_print_styled(f, r.x + x, r.y, s, "\xE2\x94\x80");           /* ─ */
-        spool_print_styled(f, r.x + x, r.y + r.h - 1, s, "\xE2\x94\x80");
-    }
-    for (y = 1; y < r.h - 1; y++) {
-        spool_print_styled(f, r.x, r.y + y, s, "\xE2\x94\x82");           /* │ */
-        spool_print_styled(f, r.x + r.w - 1, r.y + y, s, "\xE2\x94\x82");
-    }
-    spool_print_styled(f, r.x, r.y, s, "\xE2\x95\xAD");                   /* ╭ */
-    spool_print_styled(f, r.x + r.w - 1, r.y, s, "\xE2\x95\xAE");         /* ╮ */
-    spool_print_styled(f, r.x, r.y + r.h - 1, s, "\xE2\x95\xB0");         /* ╰ */
-    spool_print_styled(f, r.x + r.w - 1, r.y + r.h - 1, s, "\xE2\x95\xAF"); /* ╯ */
-}
-
 static void view(const Model *m, spool_frame *f) {
     spool_style s = SPOOL_STYLE_DEFAULT;
     spool_rect area = spool_frame_rect(f), box;
@@ -119,8 +101,7 @@ static void view(const Model *m, spool_frame *f) {
     box.h = 5;
     s = SPOOL_STYLE_DEFAULT;
     s.fg = SPOOL_CYAN;
-    draw_box(f, box, s);
-    inner = spool_frame_sub(f, spool_rect_inset(box, 1));
+    inner = spool_frame_sub(f, spool_box(f, box, SPOOL_BORDER_ROUNDED, s, "sub-frame"));
     spool_print(&inner, 1, 0, "This text lives in a sub-frame and is clipped at the border, no matter how long it gets.");
     spool_printf(&inner, 1, 1, "Keys pressed: %d", m->keys);
     spool_printf(&inner, 1, 2, "Last key: %s", m->keys ? m->last_key : "-");

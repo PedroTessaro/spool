@@ -10,6 +10,10 @@ static spool_cmd update(Model *m, spool_msg msg) {
 static void view(const Model *m, spool_frame *f) {
     spool_style s = SPOOL_STYLE_DEFAULT; s.fg = SPOOL_RGB(1,2,3);
     spool_printf(f, 0, 0, "%d", m->count); spool_print_styled(f, 0, 1, s, "x");
+    spool_rect r = spool_frame_rect(f);
+    spool_rect bottom = spool_cut_bottom(&r, 1);
+    spool_rect inner = spool_box(f, bottom, SPOOL_BORDER_ROUNDED, s, "t");
+    spool_text(f, inner, s, SPOOL_ALIGN_CENTER, "y");
 }
 SPOOL_DEFINE(Model, update, view)
 int main() {

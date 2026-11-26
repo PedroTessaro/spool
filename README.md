@@ -42,6 +42,7 @@ cc -std=c99 counter.c -o counter && ./counter
 - The renderer keeps the previous frame and only writes the cells that changed, inside a synchronized-output block to avoid flicker.
 - `update` and `view` take your real model type. `SPOOL_DEFINE` generates the `void *` wrappers, so the compiler still checks the signatures.
 - `view` draws into a frame that spool owns; there is nothing to allocate or free there.
+- Layout by cutting rectangles, boxes with borders and titles, and word-wrapped text with alignment.
 - UTF-8 throughout, including wide characters (CJK, emoji) and combining marks.
 - 16, 256 or 24-bit color, detected from the environment and downgraded when needed. `NO_COLOR` is respected.
 - The terminal is restored on normal exit, on `SIGTERM`/`SIGINT`, on crashes (best effort), after suspend/resume, and when a Windows console is closed.
@@ -110,6 +111,26 @@ spool_fill(&inner, spool_frame_rect(&inner), background_style);
 
 Control characters (ESC included) are dropped from printed text, so displayed data can't inject escape sequences.
 
+### Layout
+
+Screens are built by cutting rectangles. Each `spool_cut_*` call takes a piece off one side of an area and leaves the rest, `spool_box` draws a border and returns the space inside it, and `spool_text` wraps and aligns a paragraph:
+
+```c
+static void view(const Model *m, spool_frame *f) {
+    spool_rect r = spool_frame_rect(f);
+    spool_rect header = spool_cut_top(&r, 1);
+    spool_rect side   = spool_cut_left(&r, spool_pct(r.w, 30));
+
+    spool_text(f, header, title_style, SPOOL_ALIGN_CENTER, "My app");
+    spool_rect list = spool_box(f, side, SPOOL_BORDER_ROUNDED, border_style, "Files");
+    spool_rect body = spool_box(f, r, SPOOL_BORDER_SINGLE, border_style, m->name);
+    spool_text(f, spool_rect_pad(body, 0, 1, 0, 1), SPOOL_STYLE_DEFAULT, SPOOL_ALIGN_LEFT, m->text);
+    /* ... draw the file list into `list` ... */
+}
+```
+
+Sizes that don't fit are clamped rather than treated as errors, so the same code works in a tiny terminal. `spool_split_rows`/`spool_split_cols` divide an area into equal parts, and `spool_rect_center` places a dialog. `examples/layout.c` puts all of it together.
+
 ## Testing your program
 
 ```c
@@ -132,7 +153,7 @@ spool_headless_free(h);
 cmake -S . -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
-./build/counter     # also: ./build/stopwatch, ./build/showcase
+./build/counter     # also: ./build/stopwatch, ./build/showcase, ./build/layout
 ```
 
 On GCC and Clang the tests are built with AddressSanitizer and UndefinedBehaviorSanitizer. CI runs on Linux, macOS and Windows.
@@ -146,8 +167,8 @@ On GCC and Clang the tests are built with AddressSanitizer and UndefinedBehavior
 
 ## Roadmap
 
-1. ~~Core: terminal, input, event loop, diff renderer, commands, timers~~ (this release)
-2. Styles and layout: borders, padding, alignment, splitting areas
+1. ~~Core: terminal, input, event loop, diff renderer, commands, timers~~ (0.1)
+2. ~~Layout: cutting and splitting areas, borders, padding, wrapped and aligned text~~ (0.2)
 3. Components: text input, list, spinner, progress bar, scrollable viewport
 4. Asynchronous commands on background threads (same API)
 5. Mouse support
