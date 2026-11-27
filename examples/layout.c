@@ -73,7 +73,8 @@ static void draw_sidebar(const Model *m, spool_frame *f, spool_rect r, spool_bor
             s.attrs = SPOOL_REVERSE;
             spool_fill(f, row, s);
         }
-        spool_print_styled(f, row.x + 1, row.y, s, sections[i].title);
+        /* spool_text clips to the row, so long titles never hit the border. */
+        spool_text(f, spool_rect_pad(row, 0, 0, 0, 1), s, SPOOL_ALIGN_LEFT, sections[i].title);
     }
 }
 
