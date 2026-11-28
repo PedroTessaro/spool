@@ -441,6 +441,34 @@ int spool_input_update(spool_input *in, spool_msg msg);
  * video. */
 void spool_input_view(const spool_input *in, spool_frame *f, spool_rect r, spool_style s);
 
+/* A vertical list of strings you own (the list never copies them).
+ * Keys: Up/Down, PageUp/PageDown, Home/End. The list scrolls to keep the
+ * selected item visible. */
+typedef struct {
+    const char *const *items;
+    int count;
+    int selected; /* -1 when the list is empty */
+    int offset;   /* first visible item */
+    int height;   /* rows the list is shown in; 0 means 10 */
+} spool_list;
+
+spool_list spool_list_make(const char *const *items, int count);
+
+/* Points the list at new items, keeping the selection in range. */
+void spool_list_set_items(spool_list *l, const char *const *items, int count);
+
+/* Tells the list how many rows it is drawn in, so PageUp/PageDown move by a
+ * page and scrolling feels right. Call it when your layout changes (usually
+ * on SPOOL_MSG_RESIZE). The view is correct even if this is out of date. */
+void spool_list_set_height(spool_list *l, int height);
+
+/* Returns 1 if msg moved the selection. */
+int spool_list_update(spool_list *l, spool_msg msg);
+
+/* Draws one item per row; the selected row is filled with `selected`. */
+void spool_list_view(const spool_list *l, spool_frame *f, spool_rect r,
+                     spool_style normal, spool_style selected);
+
 /* ---- Programs -------------------------------------------------------------
  *
  * A program is your model plus two functions:
@@ -1738,6 +1766,93 @@ void spool_input_view(const spool_input *in, spool_frame *f, spool_rect r, spool
     }
     if (base < 0) base = col;
     if (in->focused && in->cursor == in->len) spool__print_in(f, r, cursor_col - base, 0, cur, " ", 1);
+}
+
+/* ======================================================================== */
+/*  Component: list                                                         */
+/* ======================================================================== */
+
+/* Smallest change to offset that keeps selected inside a window of h rows,
+ * also pulling offset back when the list got shorter. */
+static int spool__scroll_to(int offset, int selected, int h, int count) {
+    if (h < 1) h = 1;
+    if (selected < offset) offset = selected;
+    if (selected >= offset + h) offset = selected - h + 1;
+    if (offset > count - h) offset = count - h;
+    return offset < 0 ? 0 : offset;
+}
+
+static int spool__list_page(const spool_list *l) { return l->height > 0 ? l->height : 10; }
+
+static void spool__list_fix(spool_list *l) {
+    if (!l->items || l->count < 0) l->count = 0;
+    if (l->count == 0) {
+        l->selected = -1;
+        l->offset = 0;
+        return;
+    }
+    if (l->selected < 0) l->selected = 0;
+    if (l->selected >= l->count) l->selected = l->count - 1;
+    l->offset = spool__scroll_to(l->offset, l->selected, spool__list_page(l), l->count);
+}
+
+spool_list spool_list_make(const char *const *items, int count) {
+    spool_list l;
+    memset(&l, 0, sizeof l);
+    spool_list_set_items(&l, items, count);
+    return l;
+}
+
+void spool_list_set_items(spool_list *l, const char *const *items, int count) {
+    l->items = items;
+    l->count = count;
+    spool__list_fix(l);
+}
+
+void spool_list_set_height(spool_list *l, int height) {
+    l->height = height;
+    spool__list_fix(l);
+}
+
+int spool_list_update(spool_list *l, spool_msg msg) {
+    long long to;
+    int before = l->selected;
+    if (msg.type != SPOOL_MSG_KEY || msg.key.mods != 0 || l->count <= 0) return 0;
+    switch (msg.key.code) {
+    case SPOOL_KEY_UP: to = (long long)l->selected - 1; break;
+    case SPOOL_KEY_DOWN: to = (long long)l->selected + 1; break;
+    case SPOOL_KEY_PAGE_UP: to = (long long)l->selected - spool__list_page(l); break;
+    case SPOOL_KEY_PAGE_DOWN: to = (long long)l->selected + spool__list_page(l); break;
+    case SPOOL_KEY_HOME: to = 0; break;
+    case SPOOL_KEY_END: to = l->count - 1; break;
+    default: return 0;
+    }
+    if (to < 0) to = 0;
+    if (to >= l->count) to = l->count - 1;
+    l->selected = (int)to;
+    spool__list_fix(l);
+    return l->selected != before;
+}
+
+void spool_list_view(const spool_list *l, spool_frame *f, spool_rect r,
+                     spool_style normal, spool_style selected) {
+    int count = l->items ? l->count : 0, sel = l->selected, offset, row;
+    if (count <= 0 || r.w <= 0 || r.h <= 0) return;
+    if (sel < 0) sel = 0;
+    if (sel >= count) sel = count - 1;
+    /* Recompute the scroll for the rect we really got: the stored offset
+     * is only a hint, so stale sizes can never hide the selection. */
+    offset = spool__scroll_to(l->offset, sel, r.h, count);
+    for (row = 0; row < r.h && offset + row < count; row++) {
+        int i = offset + row;
+        spool_rect line = r;
+        spool_style st = i == sel ? selected : normal;
+        const char *text = l->items[i] ? l->items[i] : "";
+        line.y = spool__clamp_int((long long)r.y + row);
+        line.h = 1;
+        if (i == sel) spool_fill(f, line, st);
+        spool__print_in(f, line, 0, 0, st, text, strcspn(text, "\n"));
+    }
 }
 
 /* ======================================================================== */
