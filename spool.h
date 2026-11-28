@@ -398,6 +398,49 @@ SPOOL__INLINE spool_cmd spool__mkcmd(void) {
 /* "Nothing to do." */
 #define SPOOL_NONE spool__mkcmd()
 
+/* ---- Components -------------------------------------------------------------
+ *
+ * Ready-made pieces in the same shape as your own program: keep the struct
+ * in your model, pass messages to its _update function from your update, and
+ * draw it with its _view function from your view. Nothing is registered
+ * behind your back, so you decide which component gets the keys (focus).
+ * None of them allocate memory. */
+
+/* A single-line text field that edits a buffer you own.
+ *
+ *     char name[64] = "";
+ *     spool_input in = spool_input_make(name, sizeof name);
+ *     in.focused = 1;
+ *
+ * Keys: characters insert; Left/Right, Home/End (also Ctrl+A/Ctrl+E) move;
+ * Backspace/Delete erase; Ctrl+U erases to the start, Ctrl+K to the end and
+ * Ctrl+W the previous word. Text that would not fit in the buffer is
+ * refused. */
+typedef struct {
+    char *buf;               /* your buffer, always NUL-terminated */
+    size_t cap;              /* its size in bytes */
+    size_t len;              /* bytes in use */
+    size_t cursor;           /* cursor position in bytes, always at a character boundary */
+    const char *placeholder; /* shown dimmed while the field is empty; may be NULL */
+    uint32_t mask;           /* 0 shows the text; otherwise every character is drawn as this one */
+    int focused;             /* unfocused fields ignore keys and hide the cursor */
+} spool_input;
+
+/* Wraps buf, keeping the text already in it (cut at cap - 1 bytes if it is
+ * not terminated). The cursor starts at the end. */
+spool_input spool_input_make(char *buf, size_t cap);
+
+/* Replaces the text (cut to fit, never inside a character). */
+void spool_input_set(spool_input *in, const char *text);
+
+/* Returns 1 if msg changed the field, 0 if it was not for the field. */
+int spool_input_update(spool_input *in, spool_msg msg);
+
+/* Draws the field on the first row of r. When the text is wider than r it
+ * scrolls so the cursor stays visible. The cursor is a cell in reverse
+ * video. */
+void spool_input_view(const spool_input *in, spool_frame *f, spool_rect r, spool_style s);
+
 /* ---- Programs -------------------------------------------------------------
  *
  * A program is your model plus two functions:
@@ -1499,6 +1542,202 @@ spool_rect spool_box(spool_frame *f, spool_rect r, spool_border b, spool_style s
         }
     }
     return inner;
+}
+
+/* ======================================================================== */
+/*  Component: text input                                                   */
+/* ======================================================================== */
+
+/* Length of the longest prefix of text[0..len) that fits in max bytes and
+ * ends on a whole character, so cutting text never leaves half a UTF-8
+ * sequence behind. */
+static size_t spool__utf8_fit(const char *text, size_t len, size_t max) {
+    size_t i = 0;
+    while (i < len) {
+        uint32_t cp;
+        size_t n = spool_utf8_decode(text + i, len - i, &cp);
+        if (i + n > max) break;
+        i += n;
+    }
+    return i;
+}
+
+/* The editing unit is a "cluster": one character plus the zero-width marks
+ * that follow it (e + U+0301 is one cluster). Returns where the cluster
+ * starting at i ends. */
+static size_t spool__cluster_end(const char *buf, size_t len, size_t i) {
+    uint32_t cp;
+    if (i >= len) return len;
+    i += spool_utf8_decode(buf + i, len - i, &cp);
+    while (i < len) {
+        size_t n = spool_utf8_decode(buf + i, len - i, &cp);
+        if (spool_char_width(cp) != 0 || spool__is_control(cp)) break;
+        i += n;
+    }
+    return i;
+}
+
+/* Start of the cluster that ends at (or contains) position i. */
+static size_t spool__cluster_start(const char *buf, size_t len, size_t i) {
+    size_t at = 0;
+    for (;;) {
+        size_t next = spool__cluster_end(buf, len, at);
+        if (next >= i || next == at) return at;
+        at = next;
+    }
+}
+
+/* Columns used by the cluster at i (its first character decides). */
+static int spool__cluster_width(const char *buf, size_t len, size_t i) {
+    uint32_t cp;
+    spool_utf8_decode(buf + i, len - i, &cp);
+    return spool_char_width(cp);
+}
+
+spool_input spool_input_make(char *buf, size_t cap) {
+    spool_input in;
+    memset(&in, 0, sizeof in);
+    in.buf = buf;
+    in.cap = cap;
+    if (cap == 0) return in;
+    {
+        const char *nul = (const char *)memchr(buf, '\0', cap);
+        size_t len = nul ? (size_t)(nul - buf) : cap - 1;
+        in.len = spool__utf8_fit(buf, len, cap - 1);
+        buf[in.len] = '\0';
+    }
+    in.cursor = in.len;
+    return in;
+}
+
+void spool_input_set(spool_input *in, const char *text) {
+    size_t n;
+    if (in->cap == 0) return;
+    n = spool__utf8_fit(text, strlen(text), in->cap - 1);
+    memmove(in->buf, text, n);
+    in->buf[n] = '\0';
+    in->len = in->cursor = n;
+}
+
+/* Removes bytes [a, b) and keeps the cursor on the same text. */
+static int spool__input_erase(spool_input *in, size_t a, size_t b) {
+    if (b <= a) return 0;
+    memmove(in->buf + a, in->buf + b, in->len - b + 1);
+    in->len -= b - a;
+    if (in->cursor >= b) in->cursor -= b - a;
+    else if (in->cursor > a) in->cursor = a;
+    return 1;
+}
+
+static int spool__input_insert(spool_input *in, uint32_t cp) {
+    char bytes[4];
+    size_t n;
+    if (spool__is_control(cp) || cp >= 0x110000 || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+    n = spool_utf8_encode(cp, bytes);
+    if (in->cap == 0 || in->len + n + 1 > in->cap) return 0;
+    memmove(in->buf + in->cursor + n, in->buf + in->cursor, in->len - in->cursor + 1);
+    memcpy(in->buf + in->cursor, bytes, n);
+    in->len += n;
+    in->cursor += n;
+    return 1;
+}
+
+static int spool__input_move(spool_input *in, size_t to) {
+    if (to == in->cursor) return 0;
+    in->cursor = to;
+    return 1;
+}
+
+int spool_input_update(spool_input *in, spool_msg msg) {
+    uint32_t code = msg.key.code;
+    if (!in->focused || msg.type != SPOOL_MSG_KEY || in->cap == 0) return 0;
+    if (msg.key.mods & SPOOL_MOD_ALT) return 0;
+    if (msg.key.mods & SPOOL_MOD_CTRL) {
+        switch (code) {
+        case 'a': return spool__input_move(in, 0);
+        case 'e': return spool__input_move(in, in->len);
+        case 'u': return spool__input_erase(in, 0, in->cursor);
+        case 'k': return spool__input_erase(in, in->cursor, in->len);
+        case 'w': {
+            /* Back over spaces, then over the word. ' ' never appears
+             * inside a UTF-8 sequence, so scanning bytes is safe. */
+            size_t p = in->cursor;
+            while (p > 0 && in->buf[p - 1] == ' ') p--;
+            while (p > 0 && in->buf[p - 1] != ' ') p--;
+            return spool__input_erase(in, p, in->cursor);
+        }
+        default: return 0;
+        }
+    }
+    switch (code) {
+    case SPOOL_KEY_LEFT:
+        return spool__input_move(in, spool__cluster_start(in->buf, in->len, in->cursor));
+    case SPOOL_KEY_RIGHT:
+        return spool__input_move(in, spool__cluster_end(in->buf, in->len, in->cursor));
+    case SPOOL_KEY_HOME: return spool__input_move(in, 0);
+    case SPOOL_KEY_END: return spool__input_move(in, in->len);
+    case SPOOL_KEY_BACKSPACE:
+        return spool__input_erase(in, spool__cluster_start(in->buf, in->len, in->cursor), in->cursor);
+    case SPOOL_KEY_DELETE:
+        return spool__input_erase(in, in->cursor, spool__cluster_end(in->buf, in->len, in->cursor));
+    default:
+        return code < 0x110000 ? spool__input_insert(in, code) : 0;
+    }
+}
+
+void spool_input_view(const spool_input *in, spool_frame *f, spool_rect r, spool_style s) {
+    spool_style cur = s;
+    char mask[4];
+    size_t mask_n = 0, i;
+    int mask_w = 1, cursor_col = 0, start, col, base = -1;
+    cur.attrs ^= SPOOL_REVERSE;
+    if (r.w <= 0 || r.h <= 0) return;
+    r.h = 1;
+
+    if (in->len == 0) {
+        const char *ph = in->placeholder ? in->placeholder : "";
+        spool_style dim = s;
+        dim.attrs |= SPOOL_DIM;
+        spool__print_in(f, r, 0, 0, dim, ph, strlen(ph));
+        if (in->focused) {
+            /* The cursor sits on the placeholder's first character. */
+            size_t n = spool__cluster_end(ph, strlen(ph), 0);
+            dim.attrs ^= SPOOL_REVERSE;
+            spool__print_in(f, r, 0, 0, n ? dim : cur, n ? ph : " ", n ? n : 1);
+        }
+        return;
+    }
+
+    if (in->mask) {
+        mask_n = spool_utf8_encode(in->mask, mask);
+        mask_w = spool_char_width(in->mask);
+        if (mask_w < 1) mask_w = 1;
+    }
+
+    /* Column of the cursor, then the first column to show: just enough
+     * scrolling that the cursor lands on the last visible column. */
+    for (i = 0; i < in->cursor; i = spool__cluster_end(in->buf, in->len, i))
+        cursor_col += in->mask ? mask_w : spool__cluster_width(in->buf, in->len, i);
+    start = cursor_col - (r.w - 1);
+    if (start < 0) start = 0;
+
+    col = 0;
+    for (i = 0; i < in->len;) {
+        size_t next = spool__cluster_end(in->buf, in->len, i);
+        int w = in->mask ? mask_w : spool__cluster_width(in->buf, in->len, i);
+        if (base < 0 && col >= start) base = col; /* never start mid wide char */
+        if (base >= 0) {
+            int x = col - base;
+            spool_style st = (in->focused && i == in->cursor) ? cur : s;
+            if (x >= r.w) break;
+            if (in->mask) spool__print_in(f, r, x, 0, st, mask, mask_n);
+            else spool__print_in(f, r, x, 0, st, in->buf + i, next - i);
+        }
+        col += w;
+        i = next;
+    }
+    if (base < 0) base = col;
+    if (in->focused && in->cursor == in->len) spool__print_in(f, r, cursor_col - base, 0, cur, " ", 1);
 }
 
 /* ======================================================================== */

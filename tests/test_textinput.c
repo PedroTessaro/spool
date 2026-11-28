@@ -1,0 +1,256 @@
+#define SPOOL_IMPLEMENTATION
+#include "../spool.h"
+#include "test.h"
+
+static spool__grid grid;
+static spool_frame frame;
+
+static spool_frame *screen(int w, int h) {
+    spool__grid_free(&grid);
+    spool__grid_init(&grid, w, h);
+    frame = spool__frame_of(&grid);
+    return &frame;
+}
+
+static const char *line(const spool_frame *f, int y) {
+    static char buf[256];
+    spool_frame_line(f, y, buf, sizeof buf);
+    return buf;
+}
+
+static spool_rect rect(int x, int y, int w, int h) {
+    spool_rect r;
+    r.x = x;
+    r.y = y;
+    r.w = w;
+    r.h = h;
+    return r;
+}
+
+static spool_msg k(uint32_t code) { return spool_key_msg(code, 0); }
+static spool_msg ctrl(uint32_t c) { return spool_key_msg(c, SPOOL_MOD_CTRL); }
+
+static int reversed(const spool_frame *f, int x) {
+    return (spool_frame_cell(f, x, 0)->style.attrs & SPOOL_REVERSE) != 0;
+}
+
+/* A focused input over buf, with text already in it. */
+static spool_input focused(char *buf, size_t cap, const char *text) {
+    spool_input in = spool_input_make(buf, cap);
+    spool_input_set(&in, text);
+    in.focused = 1;
+    return in;
+}
+
+TEST(test_make_keeps_text) {
+    char b[16] = "hi";
+    spool_input in = spool_input_make(b, sizeof b);
+    CHECK_EQ_INT(in.len, 2);
+    CHECK_EQ_INT(in.cursor, 2);
+}
+
+TEST(test_make_terminates) {
+    char b[4] = {'a', 'b', 'c', 'd'};
+    char z = 'z';
+    spool_input in = spool_input_make(b, sizeof b);
+    CHECK_EQ_INT(b[3], 0);
+    CHECK_EQ_INT(in.len, 3);
+    in = spool_input_make(&z, 0);
+    CHECK_EQ_INT(in.len, 0);
+    CHECK_EQ_INT(z, 'z');
+}
+
+TEST(test_insert) {
+    char b[16];
+    spool_input in = focused(b, sizeof b, "");
+    CHECK_EQ_INT(spool_input_update(&in, k('a')), 1);
+    CHECK_EQ_INT(spool_input_update(&in, k('b')), 1);
+    CHECK_EQ_STR(b, "ab");
+    CHECK_EQ_INT(in.cursor, 2);
+}
+
+TEST(test_insert_utf8) {
+    char b[16];
+    spool_input in = focused(b, sizeof b, "");
+    spool_input_update(&in, k(0xE9));
+    CHECK_EQ_STR(b, "\xc3\xa9");
+    CHECK_EQ_INT(in.len, 2);
+}
+
+TEST(test_unfocused_ignores) {
+    char b[16] = "";
+    spool_input in = spool_input_make(b, sizeof b);
+    CHECK_EQ_INT(spool_input_update(&in, k('a')), 0);
+    CHECK_EQ_STR(b, "");
+}
+
+TEST(test_full_buffer) {
+    char b[3], c[3];
+    spool_input in = focused(b, sizeof b, ""), in2 = focused(c, sizeof c, "a");
+    CHECK_EQ_INT(spool_input_update(&in, k('a')), 1);
+    CHECK_EQ_INT(spool_input_update(&in, k('b')), 1);
+    CHECK_EQ_INT(spool_input_update(&in, k('c')), 0);
+    CHECK_EQ_STR(b, "ab");
+    CHECK_EQ_INT(spool_input_update(&in2, k(0xE9)), 0);
+    CHECK_EQ_STR(c, "a");
+}
+
+TEST(test_cursor_moves) {
+    char b[16];
+    spool_input in = focused(b, sizeof b, "abc");
+    spool_input_update(&in, k(SPOOL_KEY_LEFT));
+    spool_input_update(&in, k(SPOOL_KEY_LEFT));
+    spool_input_update(&in, k('X'));
+    CHECK_EQ_STR(b, "aXbc");
+    spool_input_update(&in, k(SPOOL_KEY_HOME));
+    CHECK_EQ_INT(in.cursor, 0);
+    CHECK_EQ_INT(spool_input_update(&in, k(SPOOL_KEY_LEFT)), 0);
+    spool_input_update(&in, k(SPOOL_KEY_END));
+    CHECK_EQ_INT(in.cursor, 4);
+    spool_input_update(&in, ctrl('a'));
+    CHECK_EQ_INT(in.cursor, 0);
+    spool_input_update(&in, ctrl('e'));
+    CHECK_EQ_INT(in.cursor, 4);
+}
+
+TEST(test_backspace_delete) {
+    char b[16];
+    spool_input in = focused(b, sizeof b, "abc");
+    spool_input_update(&in, k(SPOOL_KEY_BACKSPACE));
+    CHECK_EQ_STR(b, "ab");
+    spool_input_update(&in, k(SPOOL_KEY_HOME));
+    spool_input_update(&in, k(SPOOL_KEY_DELETE));
+    CHECK_EQ_STR(b, "b");
+    spool_input_update(&in, k(SPOOL_KEY_HOME));
+    CHECK_EQ_INT(spool_input_update(&in, k(SPOOL_KEY_BACKSPACE)), 0);
+}
+
+TEST(test_combining_moves_together) {
+    char b[16];
+    spool_input in = focused(b, sizeof b, "e\xcc\x81x");
+    spool_input_update(&in, k(SPOOL_KEY_END));
+    spool_input_update(&in, k(SPOOL_KEY_LEFT));
+    CHECK_EQ_INT(in.cursor, 3);
+    spool_input_update(&in, k(SPOOL_KEY_LEFT));
+    CHECK_EQ_INT(in.cursor, 0);
+    spool_input_update(&in, k(SPOOL_KEY_DELETE));
+    CHECK_EQ_STR(b, "x");
+}
+
+TEST(test_kills) {
+    char b[32];
+    spool_input in = focused(b, sizeof b, "hello world");
+    spool_input_update(&in, ctrl('w'));
+    CHECK_EQ_STR(b, "hello ");
+    spool_input_update(&in, ctrl('w'));
+    CHECK_EQ_STR(b, "");
+    spool_input_set(&in, "abc");
+    spool_input_update(&in, k(SPOOL_KEY_HOME));
+    spool_input_update(&in, ctrl('k'));
+    CHECK_EQ_STR(b, "");
+    spool_input_set(&in, "abc");
+    spool_input_update(&in, ctrl('u'));
+    CHECK_EQ_STR(b, "");
+    CHECK_EQ_INT(in.cursor, 0);
+}
+
+TEST(test_mods_not_inserted) {
+    char b[16];
+    spool_input in = focused(b, sizeof b, "ab");
+    CHECK_EQ_INT(spool_input_update(&in, spool_key_msg('x', SPOOL_MOD_ALT)), 0);
+    spool_input_update(&in, ctrl('a'));
+    CHECK_EQ_STR(b, "ab");
+}
+
+TEST(test_set_truncates) {
+    char b[4], c[3];
+    spool_input in = focused(b, sizeof b, "abcdef");
+    spool_input in2 = focused(c, sizeof c, "a\xc3\xa9");
+    CHECK_EQ_STR(b, "abc");
+    CHECK_EQ_INT(in.cursor, 3);
+    CHECK_EQ_STR(c, "a");
+    CHECK_EQ_INT(in2.len, 1);
+}
+
+TEST(test_view_text_and_cursor) {
+    char b[16];
+    spool_frame *f = screen(10, 1);
+    spool_input in = focused(b, sizeof b, "hi");
+    spool_input_view(&in, f, rect(0, 0, 10, 1), SPOOL_STYLE_DEFAULT);
+    CHECK_EQ_STR(line(f, 0), "hi");
+    CHECK(reversed(f, 2));
+    CHECK(!reversed(f, 1));
+}
+
+TEST(test_view_placeholder) {
+    char b[16] = "";
+    spool_frame *f = screen(10, 1);
+    spool_input in = spool_input_make(b, sizeof b);
+    in.placeholder = "Name";
+    spool_input_view(&in, f, rect(0, 0, 10, 1), SPOOL_STYLE_DEFAULT);
+    CHECK_EQ_STR(line(f, 0), "Name");
+    CHECK(spool_frame_cell(f, 1, 0)->style.attrs & SPOOL_DIM);
+    in.focused = 1;
+    f = screen(10, 1);
+    spool_input_view(&in, f, rect(0, 0, 10, 1), SPOOL_STYLE_DEFAULT);
+    CHECK(reversed(f, 0));
+}
+
+TEST(test_view_mask) {
+    char b[16];
+    spool_frame *f = screen(10, 1);
+    spool_input in = focused(b, sizeof b, "abc");
+    in.mask = '*';
+    spool_input_view(&in, f, rect(0, 0, 10, 1), SPOOL_STYLE_DEFAULT);
+    CHECK_EQ_STR(line(f, 0), "***");
+}
+
+TEST(test_view_scrolls) {
+    char b[16];
+    spool_frame *f = screen(10, 1);
+    spool_input in = focused(b, sizeof b, "abcdefgh");
+    spool_input_view(&in, f, rect(0, 0, 5, 1), SPOOL_STYLE_DEFAULT);
+    CHECK_EQ_STR(line(f, 0), "efgh");
+    CHECK(reversed(f, 4));
+}
+
+TEST(test_view_scroll_wide) {
+    char b[16];
+    spool_frame *f = screen(10, 1);
+    spool_input in = focused(b, sizeof b, "日本語");
+    spool_input_view(&in, f, rect(0, 0, 4, 1), SPOOL_STYLE_DEFAULT);
+    CHECK_EQ_STR(line(f, 0), "語");
+}
+
+TEST(test_view_unfocused_no_cursor) {
+    char b[16];
+    spool_frame *f = screen(10, 1);
+    spool_input in = focused(b, sizeof b, "hi");
+    int x;
+    in.focused = 0;
+    spool_input_view(&in, f, rect(0, 0, 10, 1), SPOOL_STYLE_DEFAULT);
+    for (x = 0; x < 10; x++) CHECK(!reversed(f, x));
+}
+
+int main(void) {
+    RUN(test_make_keeps_text);
+    RUN(test_make_terminates);
+    RUN(test_insert);
+    RUN(test_insert_utf8);
+    RUN(test_unfocused_ignores);
+    RUN(test_full_buffer);
+    RUN(test_cursor_moves);
+    RUN(test_backspace_delete);
+    RUN(test_combining_moves_together);
+    RUN(test_kills);
+    RUN(test_mods_not_inserted);
+    RUN(test_set_truncates);
+    RUN(test_view_text_and_cursor);
+    RUN(test_view_placeholder);
+    RUN(test_view_mask);
+    RUN(test_view_scrolls);
+    RUN(test_view_scroll_wide);
+    RUN(test_view_unfocused_no_cursor);
+    spool__grid_free(&grid);
+    return TEST_EXIT();
+}
