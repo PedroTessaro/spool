@@ -469,6 +469,33 @@ int spool_list_update(spool_list *l, spool_msg msg);
 void spool_list_view(const spool_list *l, spool_frame *f, spool_rect r,
                      spool_style normal, spool_style selected);
 
+/* A scrollable view of a long text you own, wrapped to the view's width.
+ * Keys: Up/Down, PageUp/PageDown, Home/End. */
+typedef struct {
+    const char *text;
+    int width, height; /* the size it is shown at, used to scroll (see set_size) */
+    int offset;        /* first visible line, after wrapping */
+} spool_viewport;
+
+spool_viewport spool_viewport_make(const char *text);
+
+/* Shows another text, back at the top. */
+void spool_viewport_set_text(spool_viewport *v, const char *text);
+
+/* Tells the viewport the size it is drawn at, so it knows how far it can
+ * scroll. Call it when your layout changes (usually on SPOOL_MSG_RESIZE).
+ * The view is correct even if this is out of date. */
+void spool_viewport_set_size(spool_viewport *v, int width, int height);
+
+/* Returns 1 if msg scrolled the view. */
+int spool_viewport_update(spool_viewport *v, spool_msg msg);
+
+void spool_viewport_view(const spool_viewport *v, spool_frame *f, spool_rect r, spool_style s);
+
+/* How far down it is scrolled: 0.0 at the top, 1.0 at the end (also 1.0
+ * when everything fits). */
+double spool_viewport_percent(const spool_viewport *v);
+
 /* ---- Programs -------------------------------------------------------------
  *
  * A program is your model plus two functions:
@@ -1473,12 +1500,14 @@ typedef struct {
     spool_rect r;
     spool_style style;
     spool_align align;
+    int skip;         /* wrapped lines to skip before the first row (scrolling) */
 } spool__text_ctx;
 
 static void spool__text_line(void *ctx, int index, const char *start, size_t len, int width) {
     spool__text_ctx *t = (spool__text_ctx *)ctx;
     int x = 0, slack = t->r.w - width;
-    if (index >= t->r.h) return;
+    index -= t->skip;
+    if (index < 0 || index >= t->r.h) return;
     if (slack < 0) slack = 0;
     /* Centered text puts the odd column of slack on the right. */
     if (t->align == SPOOL_ALIGN_CENTER) x = slack / 2;
@@ -1492,6 +1521,7 @@ int spool_text(spool_frame *f, spool_rect r, spool_style s, spool_align a, const
     t.r = r;
     t.style = s;
     t.align = a;
+    t.skip = 0;
     return spool__wrap(text, r.w, spool__text_line, &t);
 }
 
@@ -1853,6 +1883,82 @@ void spool_list_view(const spool_list *l, spool_frame *f, spool_rect r,
         if (i == sel) spool_fill(f, line, st);
         spool__print_in(f, line, 0, 0, st, text, strcspn(text, "\n"));
     }
+}
+
+/* ======================================================================== */
+/*  Component: viewport                                                     */
+/* ======================================================================== */
+
+/* Last offset that still fills the view: the end of the text sits on the
+ * bottom row, never higher. */
+static int spool__viewport_max(const char *text, int w, int h) {
+    int lines;
+    if (!text || w <= 0 || h <= 0) return 0;
+    lines = spool_text_lines(text, w);
+    return lines > h ? lines - h : 0;
+}
+
+static void spool__viewport_fix(spool_viewport *v) {
+    int max = spool__viewport_max(v->text, v->width, v->height);
+    if (v->offset > max) v->offset = max;
+    if (v->offset < 0) v->offset = 0;
+}
+
+spool_viewport spool_viewport_make(const char *text) {
+    spool_viewport v;
+    memset(&v, 0, sizeof v);
+    v.text = text;
+    return v;
+}
+
+void spool_viewport_set_text(spool_viewport *v, const char *text) {
+    v->text = text;
+    v->offset = 0;
+}
+
+void spool_viewport_set_size(spool_viewport *v, int width, int height) {
+    v->width = width;
+    v->height = height;
+    spool__viewport_fix(v);
+}
+
+int spool_viewport_update(spool_viewport *v, spool_msg msg) {
+    long long to;
+    int before = v->offset, page = v->height > 0 ? v->height : 1;
+    if (msg.type != SPOOL_MSG_KEY || msg.key.mods != 0) return 0;
+    switch (msg.key.code) {
+    case SPOOL_KEY_UP: to = (long long)v->offset - 1; break;
+    case SPOOL_KEY_DOWN: to = (long long)v->offset + 1; break;
+    case SPOOL_KEY_PAGE_UP: to = (long long)v->offset - page; break;
+    case SPOOL_KEY_PAGE_DOWN: to = (long long)v->offset + page; break;
+    case SPOOL_KEY_HOME: to = 0; break;
+    case SPOOL_KEY_END: to = spool__viewport_max(v->text, v->width, v->height); break;
+    default: return 0;
+    }
+    v->offset = spool__clamp_int(to);
+    spool__viewport_fix(v);
+    return v->offset != before;
+}
+
+void spool_viewport_view(const spool_viewport *v, spool_frame *f, spool_rect r, spool_style s) {
+    spool__text_ctx t;
+    int max;
+    if (!v->text || r.w <= 0 || r.h <= 0) return;
+    /* Clamp against the rect we really got, not the remembered size. */
+    max = spool__viewport_max(v->text, r.w, r.h);
+    t.f = f;
+    t.r = r;
+    t.style = s;
+    t.align = SPOOL_ALIGN_LEFT;
+    t.skip = v->offset < 0 ? 0 : (v->offset > max ? max : v->offset);
+    spool__wrap(v->text, r.w, spool__text_line, &t);
+}
+
+double spool_viewport_percent(const spool_viewport *v) {
+    int max = spool__viewport_max(v->text, v->width, v->height);
+    if (max == 0) return 1.0;
+    if (v->offset <= 0) return 0.0;
+    return v->offset >= max ? 1.0 : (double)v->offset / max;
 }
 
 /* ======================================================================== */
