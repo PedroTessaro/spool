@@ -496,6 +496,45 @@ void spool_viewport_view(const spool_viewport *v, spool_frame *f, spool_rect r, 
  * when everything fits). */
 double spool_viewport_percent(const spool_viewport *v);
 
+/* A spinner that animates with ticks. It uses its id as the tick kind, so
+ * pick an id you don't use for your own timers:
+ *
+ *     case SPOOL_MSG_INIT: return spool_spinner_start(&m->spin);
+ *     default:             return spool_spinner_update(&m->spin, msg);
+ */
+typedef enum { SPOOL_SPINNER_DOTS, SPOOL_SPINNER_LINE, SPOOL_SPINNER_CIRCLE } spool_spinner_kind;
+
+typedef struct {
+    int id;      /* tick kind used for the animation */
+    int kind;    /* spool_spinner_kind */
+    int frame;
+    int running;
+    int pending; /* a tick is already on its way */
+} spool_spinner;
+
+spool_spinner spool_spinner_make(int id, spool_spinner_kind kind);
+
+/* Starts the animation; returns the first tick (or nothing if one is
+ * already pending, so stopping and starting quickly never runs it twice as
+ * fast). */
+spool_cmd spool_spinner_start(spool_spinner *s);
+void spool_spinner_stop(spool_spinner *s);
+
+/* Advances on its own ticks and returns the next one while running. */
+spool_cmd spool_spinner_update(spool_spinner *s, spool_msg msg);
+
+void spool_spinner_view(const spool_spinner *s, spool_frame *f, int x, int y, spool_style st);
+
+/* A progress bar on the first row of r. fraction is clamped to 0..1. The
+ * filled part uses filled's colors; the boundary cell uses a partial block
+ * (1/8 of a cell) with filled's foreground on empty's background. */
+enum {
+    SPOOL_PROGRESS_PERCENT = 1, /* show " 42%" at the right end */
+    SPOOL_PROGRESS_ASCII = 2    /* '#' and '-' instead of blocks */
+};
+void spool_progress(spool_frame *f, spool_rect r, double fraction,
+                    spool_style filled, spool_style empty, int flags);
+
 /* ---- Programs -------------------------------------------------------------
  *
  * A program is your model plus two functions:
@@ -1959,6 +1998,117 @@ double spool_viewport_percent(const spool_viewport *v) {
     if (max == 0) return 1.0;
     if (v->offset <= 0) return 0.0;
     return v->offset >= max ? 1.0 : (double)v->offset / max;
+}
+
+/* ======================================================================== */
+/*  Component: spinner                                                      */
+/* ======================================================================== */
+
+/* Frames as explicit UTF-8 bytes, plus the delay between frames. */
+static const char *const spool__spin_dots[] = {"\xE2\xA0\x8B", "\xE2\xA0\x99", "\xE2\xA0\xB9", "\xE2\xA0\xB8", "\xE2\xA0\xBC", "\xE2\xA0\xB4", "\xE2\xA0\xA6", "\xE2\xA0\xA7", "\xE2\xA0\x87", "\xE2\xA0\x8F"};
+static const char *const spool__spin_line[] = {"|", "/", "-", "\\"};
+static const char *const spool__spin_circle[] = {"\xE2\x97\x90", "\xE2\x97\x93", "\xE2\x97\x91", "\xE2\x97\x92"};
+
+static const struct {
+    const char *const *frames;
+    int count;
+    int ms;
+} spool__spinners[] = {
+    {spool__spin_dots, 10, 80},
+    {spool__spin_line, 4, 100},
+    {spool__spin_circle, 4, 120},
+};
+
+/* The table entry for s, falling back to DOTS for an unknown kind. */
+static int spool__spin_index(const spool_spinner *s) {
+    int n = (int)(sizeof spool__spinners / sizeof spool__spinners[0]);
+    return s->kind >= 0 && s->kind < n ? s->kind : 0;
+}
+
+spool_spinner spool_spinner_make(int id, spool_spinner_kind kind) {
+    spool_spinner s;
+    memset(&s, 0, sizeof s);
+    s.id = id;
+    s.kind = (int)kind;
+    return s;
+}
+
+static spool_cmd spool__spin_schedule(spool_spinner *s) {
+    s->pending = 1;
+    return spool_tick((uint64_t)spool__spinners[spool__spin_index(s)].ms, s->id);
+}
+
+spool_cmd spool_spinner_start(spool_spinner *s) {
+    s->running = 1;
+    /* A tick from before a stop may still be on its way; it will keep the
+     * animation going, so starting another chain would double the speed. */
+    if (s->pending) return SPOOL_NONE;
+    return spool__spin_schedule(s);
+}
+
+void spool_spinner_stop(spool_spinner *s) { s->running = 0; }
+
+spool_cmd spool_spinner_update(spool_spinner *s, spool_msg msg) {
+    int n;
+    if (msg.type != SPOOL_MSG_TICK || msg.tick.kind != s->id) return SPOOL_NONE;
+    s->pending = 0;
+    if (!s->running) return SPOOL_NONE;
+    n = spool__spinners[spool__spin_index(s)].count;
+    s->frame = (s->frame >= 0 && s->frame < n - 1) ? s->frame + 1 : 0;
+    return spool__spin_schedule(s);
+}
+
+void spool_spinner_view(const spool_spinner *s, spool_frame *f, int x, int y, spool_style st) {
+    int k = spool__spin_index(s), n = spool__spinners[k].count;
+    int frame = s->frame >= 0 && s->frame < n ? s->frame : 0;
+    spool_print_styled(f, x, y, st, spool__spinners[k].frames[frame]);
+}
+
+/* ======================================================================== */
+/*  Component: progress bar                                                 */
+/* ======================================================================== */
+
+/* Left-aligned partial blocks from 1/8 to 7/8 of a cell. */
+static const char *const spool__eighths[] = {"\xE2\x96\x8F", "\xE2\x96\x8E", "\xE2\x96\x8D", "\xE2\x96\x8C", "\xE2\x96\x8B", "\xE2\x96\x8A", "\xE2\x96\x89"};
+
+void spool_progress(spool_frame *f, spool_rect r, double fraction,
+                    spool_style filled, spool_style empty, int flags) {
+    int ascii = (flags & SPOOL_PROGRESS_ASCII) != 0;
+    long long bar_w, eighths, c, c0, c1;
+    spool_style edge = filled;
+    if (r.w <= 0 || r.h <= 0) return;
+    if (!(fraction > 0)) fraction = 0; /* also catches NaN */
+    if (fraction > 1) fraction = 1;
+    bar_w = r.w;
+    if (flags & SPOOL_PROGRESS_PERCENT) {
+        char text[8];
+        int pct = (int)(fraction * 100 + 1e-9), len;
+        long long tx;
+        len = snprintf(text, sizeof text, "%d%%", pct);
+        bar_w = r.w > 5 ? r.w - 5 : 0;
+        /* Right-aligned in the last 5 columns (or the whole rect). */
+        tx = (long long)r.x + r.w - len;
+        if (tx >= (long long)r.x) spool_print(f, spool__clamp_int(tx), r.y, text);
+    }
+    /* Eighths of a cell that are filled; the epsilon keeps 0.55 * 80 from
+     * landing a hair under 44 because of floating point. */
+    eighths = (long long)(fraction * (double)bar_w * 8.0 + 1e-6);
+    if (ascii) eighths -= eighths % 8;
+    edge.bg = empty.bg;
+
+    /* Visit only the columns that are on screen, so a huge rect is cheap. */
+    c0 = r.x > 0 ? r.x : 0;
+    c1 = (long long)r.x + bar_w;
+    if (c1 > f->clip.w) c1 = f->clip.w;
+    for (c = c0; c < c1; c++) {
+        long long i = c - r.x;
+        if ((i + 1) * 8 <= eighths)
+            spool_print_styled(f, (int)c, r.y, filled, ascii ? "#" : "\xE2\x96\x88");
+        else if (i * 8 < eighths)
+            spool_print_styled(f, (int)c, r.y, edge, spool__eighths[eighths % 8 - 1]);
+        else
+            spool_print_styled(f, (int)c, r.y, empty, ascii ? "-" : " ");
+    }
 }
 
 /* ======================================================================== */
