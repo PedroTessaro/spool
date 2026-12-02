@@ -14,6 +14,21 @@ static void view(const Model *m, spool_frame *f) {
     spool_rect bottom = spool_cut_bottom(&r, 1);
     spool_rect inner = spool_box(f, bottom, SPOOL_BORDER_ROUNDED, s, "t");
     spool_text(f, inner, s, SPOOL_ALIGN_CENTER, "y");
+    static char buf[8] = "ab";
+    static const char *const items[] = {"one", "two"};
+    spool_input in = spool_input_make(buf, sizeof buf);
+    spool_list l = spool_list_make(items, 2);
+    spool_viewport v = spool_viewport_make("text");
+    spool_spinner sp = spool_spinner_make(1, SPOOL_SPINNER_LINE);
+    spool_input_update(&in, spool_key_msg('c', 0));
+    spool_list_update(&l, spool_key_msg(SPOOL_KEY_DOWN, 0));
+    spool_viewport_update(&v, spool_key_msg(SPOOL_KEY_DOWN, 0));
+    spool_spinner_update(&sp, spool_key_msg('x', 0));
+    spool_input_view(&in, f, bottom, s);
+    spool_list_view(&l, f, bottom, s, s);
+    spool_viewport_view(&v, f, bottom, s);
+    spool_spinner_view(&sp, f, 0, 1, s);
+    spool_progress(f, bottom, 0.5, s, s, SPOOL_PROGRESS_PERCENT);
 }
 SPOOL_DEFINE(Model, update, view)
 int main() {

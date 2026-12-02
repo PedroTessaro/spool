@@ -30,7 +30,7 @@
 #include <stdint.h>
 
 #define SPOOL_VERSION_MAJOR 0
-#define SPOOL_VERSION_MINOR 2
+#define SPOOL_VERSION_MINOR 3
 #define SPOOL_VERSION_PATCH 0
 
 #ifdef __cplusplus

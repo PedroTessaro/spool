@@ -43,6 +43,7 @@ cc -std=c99 counter.c -o counter && ./counter
 - `update` and `view` take your real model type. `SPOOL_DEFINE` generates the `void *` wrappers, so the compiler still checks the signatures.
 - `view` draws into a frame that spool owns; there is nothing to allocate or free there.
 - Layout by cutting rectangles, boxes with borders and titles, and word-wrapped text with alignment.
+- Components: text input, list, scrollable viewport, spinner and progress bar.
 - UTF-8 throughout, including wide characters (CJK, emoji) and combining marks.
 - 16, 256 or 24-bit color, detected from the environment and downgraded when needed. `NO_COLOR` is respected.
 - The terminal is restored on normal exit, on `SIGTERM`/`SIGINT`, on crashes (best effort), after suspend/resume, and when a Windows console is closed.
@@ -131,6 +132,35 @@ static void view(const Model *m, spool_frame *f) {
 
 Sizes that don't fit are clamped rather than treated as errors, so the same code works in a tiny terminal. `spool_split_rows`/`spool_split_cols` divide an area into equal parts, and `spool_rect_center` places a dialog. `examples/layout.c` puts all of it together.
 
+### Components
+
+spool ships a text input, a list, a scrollable viewport, a spinner and a progress bar. Each one is a struct that lives in your model. Your `update` forwards messages to the component that has the focus, and your `view` draws it wherever the layout says:
+
+```c
+typedef struct {
+    char name[64];
+    spool_input name_in;
+    spool_list files;
+    spool_spinner busy;
+} Model;
+
+static spool_cmd update(Model *m, spool_msg msg) {
+    if (msg.type == SPOOL_MSG_KEY && msg.key.code == SPOOL_KEY_ESC) return spool_quit();
+    if (spool_input_update(&m->name_in, msg)) return SPOOL_NONE; /* the field used it */
+    spool_list_update(&m->files, msg);
+    return spool_spinner_update(&m->busy, msg);
+}
+
+static void view(const Model *m, spool_frame *f) {
+    spool_rect r = spool_frame_rect(f);
+    spool_input_view(&m->name_in, f, spool_cut_top(&r, 1), SPOOL_STYLE_DEFAULT);
+    spool_spinner_view(&m->busy, f, 0, r.y, SPOOL_STYLE_DEFAULT);
+    spool_list_view(&m->files, f, spool_rect_pad(r, 0, 0, 0, 2), SPOOL_STYLE_DEFAULT, highlight);
+}
+```
+
+None of them allocate. The input edits a buffer you pass in (`spool_input_make(m->name, sizeof m->name)`), and the list and viewport point at strings you own. `spool_progress(f, r, 0.42, filled, empty, SPOOL_PROGRESS_PERCENT)` is a plain drawing call with no state. `examples/form.c` uses all of them together.
+
 ## Testing your program
 
 ```c
@@ -153,7 +183,7 @@ spool_headless_free(h);
 cmake -S . -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
-./build/counter     # also: ./build/stopwatch, ./build/showcase, ./build/layout
+./build/counter     # also: ./build/stopwatch, ./build/showcase, ./build/layout, ./build/form
 ```
 
 On GCC and Clang the tests are built with AddressSanitizer and UndefinedBehaviorSanitizer. CI runs on Linux, macOS and Windows.
@@ -169,7 +199,7 @@ On GCC and Clang the tests are built with AddressSanitizer and UndefinedBehavior
 
 1. ~~Core: terminal, input, event loop, diff renderer, commands, timers~~ (0.1)
 2. ~~Layout: cutting and splitting areas, borders, padding, wrapped and aligned text~~ (0.2)
-3. Components: text input, list, spinner, progress bar, scrollable viewport
+3. ~~Components: text input, list, spinner, progress bar, scrollable viewport~~ (0.3)
 4. Asynchronous commands on background threads (same API)
 5. Mouse support
 

@@ -72,7 +72,7 @@ endif()
 add_test(NAME test_cpp COMMAND test_cpp)
 
 if(SPOOL_BUILD_EXAMPLES)
-    foreach(example counter stopwatch showcase layout)
+    foreach(example counter stopwatch showcase layout form)
         add_executable(${example} examples/${example}.c)
         target_compile_options(${example} PRIVATE ${SPOOL_WARNINGS})
     endforeach()

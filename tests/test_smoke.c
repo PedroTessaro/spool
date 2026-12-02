@@ -3,9 +3,9 @@
 #include "test.h"
 
 TEST(test_version) {
-    CHECK_EQ_STR(spool_version(), "0.2.0");
+    CHECK_EQ_STR(spool_version(), "0.3.0");
     CHECK_EQ_INT(SPOOL_VERSION_MAJOR, 0);
-    CHECK_EQ_INT(SPOOL_VERSION_MINOR, 2);
+    CHECK_EQ_INT(SPOOL_VERSION_MINOR, 3);
     CHECK_EQ_INT(SPOOL_VERSION_PATCH, 0);
 }
 
