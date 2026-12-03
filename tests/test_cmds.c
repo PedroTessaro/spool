@@ -31,7 +31,8 @@ typedef struct {
     int user_msgs;
 } M;
 
-enum { S_FN, S_TICK, S_TICK_REPEAT, S_BATCH, S_UNDELIVERED, S_AFTER_QUIT, S_PLAIN };
+enum { S_FN, S_TICK, S_TICK_REPEAT, S_BATCH, S_UNDELIVERED, S_AFTER_QUIT, S_PLAIN, S_SEQUENCE,
+       S_SEQUENCE_AFTER_QUIT };
 
 static int dummy;
 
@@ -47,6 +48,12 @@ static spool_cmd upd(void *model, spool_msg msg) {
                                                spool_quit());
         case S_AFTER_QUIT: return spool_batch(2, spool_quit(),
                                               spool_cmd_fn(make_42, &dummy, count_data_free));
+        case S_SEQUENCE: return spool_sequence(2, spool_cmd_fn(make_a, NULL, NULL),
+                                               spool_cmd_fn(make_b, NULL, NULL));
+        case S_SEQUENCE_AFTER_QUIT:
+            return spool_batch(2, spool_quit(),
+                               spool_sequence(2, spool_cmd_fn(make_42, &dummy, count_data_free),
+                                              spool_cmd_fn(make_42, &dummy, count_data_free)));
         default: return SPOOL_NONE;
         }
     }
@@ -168,6 +175,113 @@ TEST(test_user_value_constructors) {
     CHECK(b.user.free_fn == NULL);
 }
 
+TEST(test_sequence_headless_order) {
+    M m;
+    spool_headless *h = start(&m, S_SEQUENCE);
+    CHECK_EQ_INT(m.nseq, 2);
+    CHECK(m.seq[0] == 'A' && m.seq[1] == 'B');
+    spool_headless_free(h);
+}
+
+TEST(test_sequence_discard_frees) {
+    M m;
+    spool_headless *h = start(&m, S_SEQUENCE_AFTER_QUIT);
+    CHECK_EQ_INT(fn_ran, 0);
+    CHECK_EQ_INT(data_freed, 2);
+    spool_headless_free(h);
+}
+
+/* ---- the engine's submit hook (what spool_run uses for threads) ---------- */
+
+static int hooked_fn, hooked_seq, refuse;
+static spool_cmd kept[8];
+static int nkept;
+
+static int fake_submit(void *ctx, spool_cmd *c) {
+    (void)ctx;
+    if (refuse) return -1;
+    if (c->kind == SPOOL__CMD_FN) hooked_fn++;
+    if (c->kind == SPOOL__CMD_SEQUENCE) hooked_seq++;
+    if (nkept < 8) kept[nkept++] = *c;
+    return 0;
+}
+
+static void engine_start(spool__engine *e, M *m) {
+    spool_program p;
+    memset(m, 0, sizeof *m);
+    m->scenario = S_PLAIN;
+    p.model = m;
+    p.update = upd;
+    p.view = vw;
+    spool__engine_init(e, &p, 10, 2);
+    spool__engine_step(e, 0);
+    e->submit = fake_submit;
+    hooked_fn = hooked_seq = refuse = nkept = 0;
+    data_freed = fn_ran = 0;
+}
+
+static void engine_end(spool__engine *e) {
+    int i;
+    for (i = 0; i < nkept; i++) spool__cmd_discard(&kept[i]);
+    spool__engine_destroy(e);
+}
+
+TEST(test_engine_submit_hook) {
+    spool__engine e;
+    M m;
+    spool_cmd c;
+    engine_start(&e, &m);
+    c = spool_cmd_fn(make_42, &dummy, count_data_free);
+    spool__engine_run_cmd(&e, &c);
+    c = spool_sequence(2, spool_cmd_fn(make_a, NULL, NULL), spool_cmd_fn(make_b, NULL, NULL));
+    spool__engine_run_cmd(&e, &c);
+    c = spool_batch(3, spool_cmd_fn(make_a, NULL, NULL), spool_tick(10, 3),
+                    spool_cmd_fn(make_b, NULL, NULL));
+    spool__engine_run_cmd(&e, &c);
+    CHECK_EQ_INT(hooked_fn, 3);
+    CHECK_EQ_INT(hooked_seq, 1);
+    CHECK_EQ_INT(fn_ran, 0);   /* the hook took them: nothing ran inline */
+    CHECK_EQ_INT((int)e.ntimers, 1);
+    c = spool_quit();
+    spool__engine_run_cmd(&e, &c);
+    CHECK(e.quit);
+    engine_end(&e);
+    CHECK_EQ_INT(data_freed, 1);
+}
+
+TEST(test_engine_submit_refused) {
+    spool__engine e;
+    M m;
+    spool_cmd c;
+    engine_start(&e, &m);
+    refuse = 1;
+    c = spool_cmd_fn(make_42, &dummy, count_data_free);
+    spool__engine_run_cmd(&e, &c);
+    CHECK_EQ_INT(fn_ran, 1);
+    CHECK_EQ_INT(data_freed, 1);
+    spool__engine_step(&e, 0);
+    CHECK_EQ_INT(m.got, 42);
+    engine_end(&e);
+}
+
+TEST(test_engine_deliver) {
+    spool__engine e;
+    M m;
+    spool__result r;
+    engine_start(&e, &m);
+    memset(&r, 0, sizeof r);
+    r.msg = spool_user_int(7, 5);
+    spool__engine_deliver(&e, &r);
+    spool__engine_step(&e, 0);
+    CHECK_EQ_INT(m.got, 5);
+    memset(&r, 0, sizeof r);
+    r.is_cmd = 1;
+    r.cmd = spool_tick(10, 4);
+    spool__engine_deliver(&e, &r);
+    CHECK_EQ_INT((int)e.ntimers, 1);
+    engine_end(&e);
+}
+
 int main(void) {
     RUN(test_cmd_fn_delivers);
     RUN(test_tick_once);
@@ -178,5 +292,10 @@ int main(void) {
     RUN(test_cmds_after_quit_discarded);
     RUN(test_send_after_quit_freed);
     RUN(test_user_value_constructors);
+    RUN(test_sequence_headless_order);
+    RUN(test_sequence_discard_frees);
+    RUN(test_engine_submit_hook);
+    RUN(test_engine_submit_refused);
+    RUN(test_engine_deliver);
     return TEST_EXIT();
 }

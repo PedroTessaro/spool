@@ -2552,6 +2552,15 @@ SPOOL__FN void spool__sleep_ms(int ms) {
 }
 #endif
 
+/* Finished work travelling from a worker to the main loop: a message for
+ * update, or a QUIT/TICK met inside a sequence (only the main thread may
+ * touch the engine, so those are sent back to run there). */
+typedef struct {
+    int is_cmd;
+    spool_msg msg;
+    spool_cmd cmd;
+} spool__result;
+
 #ifdef SPOOL_NO_THREADS
 
 int spool_cancelled(void) { return 0; }
@@ -2618,15 +2627,6 @@ static int spool__thread_start(spool__thread *t, void *(*fn)(void *), void *arg)
 }
 static void spool__thread_join(spool__thread t) { pthread_join(t, NULL); }
 #endif
-
-/* Finished work travelling from a worker to the main loop: a message for
- * update, or a QUIT/TICK met inside a sequence (only the main thread may
- * touch the engine, so those are sent back to run there). */
-typedef struct {
-    int is_cmd;
-    spool_msg msg;
-    spool_cmd cmd;
-} spool__result;
 
 typedef struct spool__job {
     spool_cmd cmd;
@@ -2889,6 +2889,11 @@ typedef struct {
     int quit;                  /* spool_quit() was returned */
     int dirty;                 /* the model may have changed: call view */
     int full_redraw;           /* next render must repaint everything */
+    /* Where FN and SEQUENCE commands go to run elsewhere (spool_run's worker
+     * pool). Returns 0 if it took the command; when it is NULL or refuses,
+     * the command runs right here. */
+    int (*submit)(void *ctx, spool_cmd *c);
+    void *submit_ctx;
 } spool__engine;
 
 /* Frees what an undelivered message owns (the ownership rule). */
@@ -2944,13 +2949,17 @@ static void spool__cmd_discard(spool_cmd *c) {
     }
 }
 
-/* Runs a command. In this version commands run synchronously, right here;
- * the API is shaped so that a later version can run FN commands on a thread
- * without changing user code. Once quit is requested, remaining commands are
- * discarded (their data still freed). */
+/* Runs a command. Functions and sequences go to the submit hook when there
+ * is one (worker threads); otherwise they run right here, in order, which is
+ * also what the headless backend wants for predictable tests. A batch is
+ * taken apart so its functions can run at the same time. Once quit is
+ * requested, remaining commands are discarded (their data still freed). */
 static void spool__engine_run_cmd(spool__engine *e, spool_cmd *c) {
     int i;
     if (e->quit) { spool__cmd_discard(c); return; }
+    if ((c->kind == SPOOL__CMD_FN || c->kind == SPOOL__CMD_SEQUENCE) && e->submit &&
+        e->submit(e->submit_ctx, c) == 0)
+        return;
     switch (c->kind) {
     case SPOOL__CMD_QUIT:
         e->quit = 1;
@@ -2972,6 +2981,13 @@ static void spool__engine_run_cmd(spool__engine *e, spool_cmd *c) {
     default:
         break;
     }
+}
+
+/* Hands the engine something a worker finished: a message joins the queue,
+ * a command (QUIT or TICK from a sequence) runs now. */
+SPOOL__FN void spool__engine_deliver(spool__engine *e, spool__result *r) {
+    if (r->is_cmd) spool__engine_run_cmd(e, &r->cmd);
+    else spool__engine_push(e, r->msg);
 }
 
 SPOOL__FN int spool__engine_init(spool__engine *e, const spool_program *p, int w, int h) {
