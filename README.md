@@ -153,13 +153,15 @@ static spool_cmd update(Model *m, spool_msg msg) {
 
 static void view(const Model *m, spool_frame *f) {
     spool_rect r = spool_frame_rect(f);
+    spool_style highlight = SPOOL_STYLE_DEFAULT;
+    highlight.attrs = SPOOL_REVERSE;
     spool_input_view(&m->name_in, f, spool_cut_top(&r, 1), SPOOL_STYLE_DEFAULT);
     spool_spinner_view(&m->busy, f, 0, r.y, SPOOL_STYLE_DEFAULT);
     spool_list_view(&m->files, f, spool_rect_pad(r, 0, 0, 0, 2), SPOOL_STYLE_DEFAULT, highlight);
 }
 ```
 
-None of them allocate. The input edits a buffer you pass in (`spool_input_make(m->name, sizeof m->name)`), and the list and viewport point at strings you own. `spool_progress(f, r, 0.42, filled, empty, SPOOL_PROGRESS_PERCENT)` is a plain drawing call with no state. `examples/form.c` uses all of them together.
+None of them allocate. The input edits a buffer you pass in (`spool_input_make(m->name, sizeof m->name)`) and only takes keys while `focused` is set; the list and viewport point at strings you own. `spool_progress(f, r, 0.42, filled, empty, SPOOL_PROGRESS_PERCENT)` is a plain drawing call with no state. `examples/form.c` uses all of them together.
 
 ## Testing your program
 

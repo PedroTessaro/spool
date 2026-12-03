@@ -232,6 +232,41 @@ TEST(test_view_unfocused_no_cursor) {
     for (x = 0; x < 10; x++) CHECK(!reversed(f, x));
 }
 
+TEST(test_fields_set_by_hand) {
+    /* Resetting a form by hand must not hang or write out of bounds. */
+    char b[16];
+    spool_frame *f = screen(10, 1);
+    spool_input in = focused(b, sizeof b, "abc");
+    in.cursor = 10;
+    spool_input_view(&in, f, rect(0, 0, 10, 1), SPOOL_STYLE_DEFAULT);
+    CHECK_EQ_STR(line(f, 0), "abc");
+    spool_input_update(&in, ctrl('u'));
+    CHECK_EQ_STR(b, "");
+
+    spool_input_set(&in, "abc");
+    b[0] = '\0';
+    in.len = 0;
+    spool_input_update(&in, k('x'));
+    CHECK_EQ_STR(b, "x");
+    CHECK_EQ_INT(in.cursor, 1);
+
+    spool_input_set(&in, "e\xcc\x81");
+    in.cursor = 2; /* inside the mark's bytes */
+    spool_input_update(&in, k('z'));
+    CHECK_EQ_STR(b, "ze\xcc\x81");
+}
+
+TEST(test_view_cursor_on_wide_at_edge) {
+    char b[32];
+    spool_frame *f = screen(10, 1);
+    spool_input in = focused(b, sizeof b, "\xe4\xb8\x80\xe4\xba\x8c\xe4\xb8\x89"
+                                          "\xe5\x9b\x9b\xe4\xba\x94\xe5\x85\xad"); /* 一二三四五六 */
+    spool_input_update(&in, k(SPOOL_KEY_LEFT));
+    spool_input_view(&in, f, rect(0, 0, 5, 1), SPOOL_STYLE_DEFAULT);
+    CHECK_EQ_STR(line(f, 0), "\xe4\xba\x94\xe5\x85\xad"); /* 五六 */
+    CHECK(reversed(f, 2));
+}
+
 int main(void) {
     RUN(test_make_keeps_text);
     RUN(test_make_terminates);
@@ -251,6 +286,8 @@ int main(void) {
     RUN(test_view_scrolls);
     RUN(test_view_scroll_wide);
     RUN(test_view_unfocused_no_cursor);
+    RUN(test_fields_set_by_hand);
+    RUN(test_view_cursor_on_wide_at_edge);
     spool__grid_free(&grid);
     return TEST_EXIT();
 }

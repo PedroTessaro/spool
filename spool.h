@@ -1691,6 +1691,26 @@ static int spool__cluster_width(const char *buf, size_t len, size_t i) {
     return spool_char_width(cp);
 }
 
+/* The fields are public, so code may change them by hand (buf[0] = 0 to
+ * clear a form, say). Work out a consistent length and cursor: len no longer
+ * than the text really in buf, cursor inside it and at a cluster start. */
+static void spool__input_sane(const spool_input *in, size_t *len_out, size_t *cursor_out) {
+    size_t len = 0, at = 0, cursor;
+    if (in->cap > 0 && in->buf) {
+        const char *nul = (const char *)memchr(in->buf, '\0', in->cap);
+        len = nul ? (size_t)(nul - in->buf) : in->cap - 1;
+    }
+    if (in->len < len) len = in->len;
+    cursor = in->cursor < len ? in->cursor : len;
+    for (;;) {
+        size_t next = spool__cluster_end(in->buf, len, at);
+        if (next > cursor || next == at) break;
+        at = next;
+    }
+    *len_out = len;
+    *cursor_out = at;
+}
+
 spool_input spool_input_make(char *buf, size_t cap) {
     spool_input in;
     memset(&in, 0, sizeof in);
@@ -1747,8 +1767,15 @@ static int spool__input_move(spool_input *in, size_t to) {
 
 int spool_input_update(spool_input *in, spool_msg msg) {
     uint32_t code = msg.key.code;
-    if (!in->focused || msg.type != SPOOL_MSG_KEY || in->cap == 0) return 0;
+    if (!in->focused || msg.type != SPOOL_MSG_KEY || in->cap == 0 || !in->buf) return 0;
     if (msg.key.mods & SPOOL_MOD_ALT) return 0;
+    {
+        size_t len, cursor;
+        spool__input_sane(in, &len, &cursor);
+        in->len = len;
+        in->cursor = cursor;
+        in->buf[len] = '\0';
+    }
     if (msg.key.mods & SPOOL_MOD_CTRL) {
         switch (code) {
         case 'a': return spool__input_move(in, 0);
@@ -1786,12 +1813,14 @@ void spool_input_view(const spool_input *in, spool_frame *f, spool_rect r, spool
     spool_style cur = s;
     char mask[4];
     size_t mask_n = 0, i;
-    int mask_w = 1, cursor_col = 0, start, col, base = -1;
+    size_t len, cursor;
+    int mask_w = 1, cursor_col = 0, cursor_w = 1, start, col, base = -1;
     cur.attrs ^= SPOOL_REVERSE;
     if (r.w <= 0 || r.h <= 0) return;
     r.h = 1;
+    spool__input_sane(in, &len, &cursor);
 
-    if (in->len == 0) {
+    if (len == 0) {
         const char *ph = in->placeholder ? in->placeholder : "";
         spool_style dim = s;
         dim.attrs |= SPOOL_DIM;
@@ -1812,20 +1841,24 @@ void spool_input_view(const spool_input *in, spool_frame *f, spool_rect r, spool
     }
 
     /* Column of the cursor, then the first column to show: just enough
-     * scrolling that the cursor lands on the last visible column. */
-    for (i = 0; i < in->cursor; i = spool__cluster_end(in->buf, in->len, i))
-        cursor_col += in->mask ? mask_w : spool__cluster_width(in->buf, in->len, i);
-    start = cursor_col - (r.w - 1);
+     * scrolling that the cursor ends on the last visible column. */
+    for (i = 0; i < cursor; i = spool__cluster_end(in->buf, len, i))
+        cursor_col += in->mask ? mask_w : spool__cluster_width(in->buf, len, i);
+    if (cursor < len) cursor_w = in->mask ? mask_w : spool__cluster_width(in->buf, len, cursor);
+    if (cursor_w < 1) cursor_w = 1;
+    /* The whole cursor cell must fit: a wide character under the cursor
+     * needs both of its columns on screen. */
+    start = cursor_col + cursor_w - r.w;
     if (start < 0) start = 0;
 
     col = 0;
-    for (i = 0; i < in->len;) {
-        size_t next = spool__cluster_end(in->buf, in->len, i);
-        int w = in->mask ? mask_w : spool__cluster_width(in->buf, in->len, i);
+    for (i = 0; i < len;) {
+        size_t next = spool__cluster_end(in->buf, len, i);
+        int w = in->mask ? mask_w : spool__cluster_width(in->buf, len, i);
         if (base < 0 && col >= start) base = col; /* never start mid wide char */
         if (base >= 0) {
             int x = col - base;
-            spool_style st = (in->focused && i == in->cursor) ? cur : s;
+            spool_style st = (in->focused && i == cursor) ? cur : s;
             if (x >= r.w) break;
             if (in->mask) spool__print_in(f, r, x, 0, st, mask, mask_n);
             else spool__print_in(f, r, x, 0, st, in->buf + i, next - i);
@@ -1834,7 +1867,7 @@ void spool_input_view(const spool_input *in, spool_frame *f, spool_rect r, spool
         i = next;
     }
     if (base < 0) base = col;
-    if (in->focused && in->cursor == in->len) spool__print_in(f, r, cursor_col - base, 0, cur, " ", 1);
+    if (in->focused && cursor == len) spool__print_in(f, r, cursor_col - base, 0, cur, " ", 1);
 }
 
 /* ======================================================================== */
@@ -1846,7 +1879,9 @@ void spool_input_view(const spool_input *in, spool_frame *f, spool_rect r, spool
 static int spool__scroll_to(int offset, int selected, int h, int count) {
     if (h < 1) h = 1;
     if (selected < offset) offset = selected;
-    if (selected >= offset + h) offset = selected - h + 1;
+    /* selected - offset can't overflow here (both in range, selected >= offset);
+     * offset + h could. */
+    if (selected - offset >= h) offset = selected - h + 1;
     if (offset > count - h) offset = count - h;
     return offset < 0 ? 0 : offset;
 }

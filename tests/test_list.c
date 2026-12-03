@@ -1,6 +1,7 @@
 #define SPOOL_IMPLEMENTATION
 #include "../spool.h"
 #include "test.h"
+#include <limits.h>
 
 static spool__grid grid;
 static spool_frame frame;
@@ -157,6 +158,18 @@ TEST(test_keys_ignored_when_empty) {
     CHECK_EQ_INT(l.selected, -1);
 }
 
+TEST(test_huge_heights) {
+    spool_frame *f = screen(6, 2);
+    spool_list l = spool_list_make(items, 10);
+    l.selected = 7;
+    l.offset = 5;
+    spool_list_set_height(&l, INT_MAX);
+    CHECK_EQ_INT(l.offset, 0);
+    l.offset = 3;
+    spool_list_view(&l, f, rect(0, 0, 6, INT_MAX), SPOOL_STYLE_DEFAULT, SPOOL_STYLE_DEFAULT);
+    CHECK_EQ_STR(line(f, 0), "a");
+}
+
 int main(void) {
     RUN(test_make);
     RUN(test_up_down);
@@ -169,6 +182,7 @@ int main(void) {
     RUN(test_view_garbage_state);
     RUN(test_view_empty);
     RUN(test_keys_ignored_when_empty);
+    RUN(test_huge_heights);
     spool__grid_free(&grid);
     return TEST_EXIT();
 }
