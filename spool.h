@@ -370,20 +370,35 @@ struct spool_cmd {
 /* Ends the program after this update. */
 spool_cmd spool_quit(void);
 
-/* Runs fn(data) and delivers the message it returns to update. Ownership:
- * after update returns the command, data belongs to spool, which calls
- * free_fn(data) (if not NULL) once fn has run, or if it never runs because
- * the program quit first. In this version fn runs synchronously, before the
- * next message is handled; a future version will run it on a thread, with
- * the same API. */
+/* Runs fn(data) on a worker thread and delivers the message it returns to
+ * update, so slow work (files, network) never freezes the screen.
+ *
+ * fn runs on another thread, so it must not touch your model: give it
+ * everything it needs through data. Ownership: after update returns the
+ * command, data belongs to spool, which calls free_fn(data) (if not NULL)
+ * once fn has run (possibly on the worker thread), or if it never runs
+ * because the program quit first.
+ *
+ * Define SPOOL_NO_THREADS before including spool.h to run commands on the
+ * main thread instead, before the next message is handled. */
 spool_cmd spool_cmd_fn(spool_msg (*fn)(void *data), void *data, void (*free_fn)(void *data));
 
 /* Delivers one SPOOL_MSG_TICK (with this kind) after ms milliseconds. Fires
  * once: to repeat, return spool_tick again when you handle the tick. */
 spool_cmd spool_tick(uint64_t ms, int kind);
 
-/* Runs several commands, in order: spool_batch(2, cmd_a, cmd_b). */
+/* Runs several commands at the same time: spool_batch(2, cmd_a, cmd_b).
+ * Their messages arrive in whatever order they finish. */
 spool_cmd spool_batch(int count, ...);
+
+/* Runs several commands one after another: each function finishes and its
+ * message is queued before the next one starts. */
+spool_cmd spool_sequence(int count, ...);
+
+/* Inside a command function: returns 1 once the program is quitting, so
+ * long work can stop early. spool_run waits for running commands before it
+ * returns. Always 0 outside a running program. */
+int spool_cancelled(void);
 
 /* User messages: kind is yours to define. spool_user_msg carries a pointer
  * (see spool_user_data for the ownership rule); the others carry a value. */
@@ -2422,7 +2437,8 @@ enum {
     SPOOL__CMD_QUIT,
     SPOOL__CMD_FN,
     SPOOL__CMD_TICK,
-    SPOOL__CMD_BATCH
+    SPOOL__CMD_BATCH,
+    SPOOL__CMD_SEQUENCE
 };
 
 spool_cmd spool_quit(void) {
@@ -2451,22 +2467,39 @@ spool_cmd spool_tick(uint64_t ms, int kind) {
 
 static void spool__cmd_discard(spool_cmd *c);
 
-spool_cmd spool_batch(int count, ...) {
+/* Shared by spool_batch and spool_sequence: copies the commands into a
+ * heap array that the group owns. */
+static spool_cmd spool__group(int kind, int count, va_list ap) {
     spool_cmd c = SPOOL_NONE;
-    va_list ap;
     int i;
     if (count <= 0) return c;
     c.batch = (spool_cmd *)SPOOL_MALLOC(sizeof(spool_cmd) * (size_t)count);
-    va_start(ap, count);
     for (i = 0; i < count; i++) {
         spool_cmd item = va_arg(ap, spool_cmd);
         if (c.batch) c.batch[i] = item;
         else spool__cmd_discard(&item); /* out of memory: still free data */
     }
-    va_end(ap);
     if (!c.batch) return c;
-    c.kind = SPOOL__CMD_BATCH;
+    c.kind = kind;
     c.batch_len = count;
+    return c;
+}
+
+spool_cmd spool_batch(int count, ...) {
+    spool_cmd c;
+    va_list ap;
+    va_start(ap, count);
+    c = spool__group(SPOOL__CMD_BATCH, count, ap);
+    va_end(ap);
+    return c;
+}
+
+spool_cmd spool_sequence(int count, ...) {
+    spool_cmd c;
+    va_list ap;
+    va_start(ap, count);
+    c = spool__group(SPOOL__CMD_SEQUENCE, count, ap);
+    va_end(ap);
     return c;
 }
 
@@ -2496,6 +2529,335 @@ spool_msg spool_user_double(int kind, double d) {
     m.user.d = d;
     return m;
 }
+
+/* ======================================================================== */
+/*  Threads and the worker pool                                             */
+/* ======================================================================== */
+
+/* Sleeps the calling thread (used by tests and examples' helpers). */
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+SPOOL__FN void spool__sleep_ms(int ms) { Sleep(ms > 0 ? (DWORD)ms : 0); }
+#else
+#  include <time.h>
+SPOOL__FN void spool__sleep_ms(int ms) {
+    struct timespec ts;
+    if (ms <= 0) return;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) != 0) {} /* resume after signals */
+}
+#endif
+
+#ifdef SPOOL_NO_THREADS
+
+int spool_cancelled(void) { return 0; }
+
+#else
+
+#ifndef SPOOL_WORKERS
+#  define SPOOL_WORKERS 4
+#endif
+
+/* Minimal wrappers so the pool reads the same on both systems. */
+#ifdef _WIN32
+#  include <process.h>
+typedef CRITICAL_SECTION spool__mutex;
+typedef CONDITION_VARIABLE spool__cond;
+typedef HANDLE spool__thread;
+#  define SPOOL__THREAD_FN unsigned __stdcall
+SPOOL__FN int spool__mutex_init(spool__mutex *m) { InitializeCriticalSection(m); return 0; }
+SPOOL__FN void spool__mutex_destroy(spool__mutex *m) { DeleteCriticalSection(m); }
+SPOOL__FN void spool__mutex_lock(spool__mutex *m) { EnterCriticalSection(m); }
+SPOOL__FN void spool__mutex_unlock(spool__mutex *m) { LeaveCriticalSection(m); }
+static int spool__cond_init(spool__cond *c) { InitializeConditionVariable(c); return 0; }
+static void spool__cond_destroy(spool__cond *c) { (void)c; }
+static void spool__cond_wait(spool__cond *c, spool__mutex *m) { SleepConditionVariableCS(c, m, INFINITE); }
+static void spool__cond_wait_ms(spool__cond *c, spool__mutex *m, int ms) {
+    SleepConditionVariableCS(c, m, ms > 0 ? (DWORD)ms : 0);
+}
+static void spool__cond_broadcast(spool__cond *c) { WakeAllConditionVariable(c); }
+static int spool__thread_start(spool__thread *t, unsigned(__stdcall *fn)(void *), void *arg) {
+    *t = (HANDLE)_beginthreadex(NULL, 0, fn, arg, 0, NULL);
+    return *t ? 0 : -1;
+}
+static void spool__thread_join(spool__thread t) {
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+}
+#else
+#  include <pthread.h>
+typedef pthread_mutex_t spool__mutex;
+typedef pthread_cond_t spool__cond;
+typedef pthread_t spool__thread;
+#  define SPOOL__THREAD_FN void *
+SPOOL__FN int spool__mutex_init(spool__mutex *m) { return pthread_mutex_init(m, NULL) == 0 ? 0 : -1; }
+SPOOL__FN void spool__mutex_destroy(spool__mutex *m) { pthread_mutex_destroy(m); }
+SPOOL__FN void spool__mutex_lock(spool__mutex *m) { pthread_mutex_lock(m); }
+SPOOL__FN void spool__mutex_unlock(spool__mutex *m) { pthread_mutex_unlock(m); }
+static int spool__cond_init(spool__cond *c) { return pthread_cond_init(c, NULL) == 0 ? 0 : -1; }
+static void spool__cond_destroy(spool__cond *c) { pthread_cond_destroy(c); }
+static void spool__cond_wait(spool__cond *c, spool__mutex *m) { pthread_cond_wait(c, m); }
+static void spool__cond_wait_ms(spool__cond *c, spool__mutex *m, int ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(c, m, &ts);
+}
+static void spool__cond_broadcast(spool__cond *c) { pthread_cond_broadcast(c); }
+static int spool__thread_start(spool__thread *t, void *(*fn)(void *), void *arg) {
+    return pthread_create(t, NULL, fn, arg) == 0 ? 0 : -1;
+}
+static void spool__thread_join(spool__thread t) { pthread_join(t, NULL); }
+#endif
+
+/* Finished work travelling from a worker to the main loop: a message for
+ * update, or a QUIT/TICK met inside a sequence (only the main thread may
+ * touch the engine, so those are sent back to run there). */
+typedef struct {
+    int is_cmd;
+    spool_msg msg;
+    spool_cmd cmd;
+} spool__result;
+
+typedef struct spool__job {
+    spool_cmd cmd;
+    struct spool__job *next;
+} spool__job;
+
+typedef struct spool__done {
+    spool__result r;
+    struct spool__done *next;
+} spool__done;
+
+/* A fixed set of worker threads fed from a job queue. Threads start on the
+ * first submit, so programs that never use spool_cmd_fn never create any.
+ * Every field below `lock` is shared and only touched with lock held. */
+typedef struct {
+    int workers;                 /* threads to start */
+    void (*wake)(void *ctx);     /* called after each result is queued */
+    void *wake_ctx;
+    spool__mutex lock;
+    spool__cond changed;         /* new job, new result, or stopping */
+    int started;                 /* threads running */
+    int stopping;                /* set by stop: also what spool_cancelled reports */
+    spool__job *jobs, *jobs_tail;
+    spool__done *done, *done_tail;
+    spool__thread threads[SPOOL_WORKERS];
+} spool__pool;
+
+/* The pool whose threads are running, for spool_cancelled. Set before the
+ * first thread starts and cleared after the last one is joined, so workers
+ * always see a valid pointer. */
+static spool__pool *spool__active_pool;
+
+static void spool__result_discard(spool__result *r) {
+    if (r->is_cmd) spool__cmd_discard(&r->cmd);
+    else if (r->msg.type == SPOOL_MSG_USER && r->msg.user.free_fn) r->msg.user.free_fn(r->msg.user.ptr);
+}
+
+static int spool__pool_stopping(spool__pool *p) {
+    int v;
+    spool__mutex_lock(&p->lock);
+    v = p->stopping;
+    spool__mutex_unlock(&p->lock);
+    return v;
+}
+
+int spool_cancelled(void) {
+    spool__pool *p = spool__active_pool;
+    return p ? spool__pool_stopping(p) : 0;
+}
+
+/* Queues a result for the main loop and wakes it. */
+static void spool__pool_post(spool__pool *p, spool__result *r) {
+    spool__done *d = (spool__done *)SPOOL_MALLOC(sizeof *d);
+    if (!d) {
+        spool__result_discard(r); /* out of memory: at least free it */
+        return;
+    }
+    d->r = *r;
+    d->next = NULL;
+    spool__mutex_lock(&p->lock);
+    if (p->done_tail) p->done_tail->next = d;
+    else p->done = d;
+    p->done_tail = d;
+    spool__cond_broadcast(&p->changed);
+    spool__mutex_unlock(&p->lock);
+    if (p->wake) p->wake(p->wake_ctx);
+}
+
+/* Runs one job on a worker thread. Functions run here; a sequence walks its
+ * children in order (nested groups too) and stops early when the program is
+ * quitting; QUIT and TICK go back to the main thread. */
+static void spool__pool_run(spool__pool *p, spool_cmd *c) {
+    spool__result r;
+    int i;
+    memset(&r, 0, sizeof r);
+    switch (c->kind) {
+    case SPOOL__CMD_FN:
+        r.msg = c->fn(c->data);
+        if (c->free_fn) c->free_fn(c->data);
+        spool__pool_post(p, &r);
+        break;
+    case SPOOL__CMD_BATCH:
+    case SPOOL__CMD_SEQUENCE:
+        for (i = 0; i < c->batch_len; i++) {
+            if (spool__pool_stopping(p)) spool__cmd_discard(&c->batch[i]);
+            else spool__pool_run(p, &c->batch[i]);
+        }
+        SPOOL_FREE(c->batch);
+        break;
+    case SPOOL__CMD_QUIT:
+    case SPOOL__CMD_TICK:
+        r.is_cmd = 1;
+        r.cmd = *c;
+        spool__pool_post(p, &r);
+        break;
+    default:
+        break;
+    }
+}
+
+static SPOOL__THREAD_FN spool__worker(void *arg) {
+    spool__pool *p = (spool__pool *)arg;
+    spool__mutex_lock(&p->lock);
+    for (;;) {
+        spool__job *j;
+        while (!p->jobs && !p->stopping) spool__cond_wait(&p->changed, &p->lock);
+        if (p->stopping) break; /* queued jobs are discarded by stop */
+        j = p->jobs;
+        p->jobs = j->next;
+        if (!p->jobs) p->jobs_tail = NULL;
+        spool__mutex_unlock(&p->lock);
+        spool__pool_run(p, &j->cmd);
+        SPOOL_FREE(j);
+        spool__mutex_lock(&p->lock);
+    }
+    spool__mutex_unlock(&p->lock);
+    return 0;
+}
+
+SPOOL__FN int spool__pool_init(spool__pool *p, int workers, void (*wake)(void *), void *ctx) {
+    memset(p, 0, sizeof *p);
+    p->workers = workers < 0 ? 0 : (workers > SPOOL_WORKERS ? SPOOL_WORKERS : workers);
+    p->wake = wake;
+    p->wake_ctx = ctx;
+    if (spool__mutex_init(&p->lock) != 0) return -1;
+    if (spool__cond_init(&p->changed) != 0) {
+        spool__mutex_destroy(&p->lock);
+        return -1;
+    }
+    return 0;
+}
+
+/* Hands a FN or group command to the workers. On success the pool owns it;
+ * on failure (no threads, out of memory, stopping) the caller still does. */
+SPOOL__FN int spool__pool_submit(spool__pool *p, spool_cmd *c) {
+    spool__job *j;
+    if (p->workers <= 0) return -1;
+    j = (spool__job *)SPOOL_MALLOC(sizeof *j);
+    if (!j) return -1;
+    spool__mutex_lock(&p->lock);
+    if (p->stopping) {
+        spool__mutex_unlock(&p->lock);
+        SPOOL_FREE(j);
+        return -1;
+    }
+    if (p->started == 0) {
+        spool__active_pool = p;
+        while (p->started < p->workers &&
+               spool__thread_start(&p->threads[p->started], spool__worker, p) == 0)
+            p->started++;
+        if (p->started == 0) {
+            spool__active_pool = NULL;
+            spool__mutex_unlock(&p->lock);
+            SPOOL_FREE(j);
+            return -1;
+        }
+    }
+    j->cmd = *c;
+    j->next = NULL;
+    if (p->jobs_tail) p->jobs_tail->next = j;
+    else p->jobs = j;
+    p->jobs_tail = j;
+    spool__cond_broadcast(&p->changed);
+    spool__mutex_unlock(&p->lock);
+    return 0;
+}
+
+static int spool__pool_pop(spool__pool *p, spool__result *out) {
+    spool__done *d = p->done;
+    if (!d) return 0;
+    p->done = d->next;
+    if (!p->done) p->done_tail = NULL;
+    *out = d->r;
+    SPOOL_FREE(d);
+    return 1;
+}
+
+/* Takes one finished result without waiting: 1 if there was one. */
+SPOOL__FN int spool__pool_take(spool__pool *p, spool__result *out) {
+    int got;
+    spool__mutex_lock(&p->lock);
+    got = spool__pool_pop(p, out);
+    spool__mutex_unlock(&p->lock);
+    return got;
+}
+
+/* Like take, but waits up to ms milliseconds for a result. */
+SPOOL__FN int spool__pool_wait(spool__pool *p, spool__result *out, int ms) {
+    int got, step;
+    spool__mutex_lock(&p->lock);
+    /* Wait in short slices so a spurious or early wake-up never shortens
+     * or stretches the total much. */
+    for (step = 0; !(got = spool__pool_pop(p, out)) && step < ms; step += 10)
+        spool__cond_wait_ms(&p->changed, &p->lock, 10);
+    spool__mutex_unlock(&p->lock);
+    return got;
+}
+
+/* Stops the pool: running functions finish (spool_cancelled() now returns
+ * 1 for them), queued jobs are discarded, and all threads are joined.
+ * Results already produced stay queued for take or free. */
+SPOOL__FN void spool__pool_stop(spool__pool *p) {
+    spool__job *queued;
+    int i, n;
+    spool__mutex_lock(&p->lock);
+    p->stopping = 1;
+    queued = p->jobs;
+    p->jobs = p->jobs_tail = NULL;
+    n = p->started;
+    spool__cond_broadcast(&p->changed);
+    spool__mutex_unlock(&p->lock);
+    while (queued) {
+        spool__job *next = queued->next;
+        spool__cmd_discard(&queued->cmd);
+        SPOOL_FREE(queued);
+        queued = next;
+    }
+    for (i = 0; i < n; i++) spool__thread_join(p->threads[i]);
+    p->started = 0;
+    if (spool__active_pool == p) spool__active_pool = NULL;
+}
+
+/* Frees results nobody took and the pool's locks. Call after stop. */
+SPOOL__FN void spool__pool_free(spool__pool *p) {
+    spool__result r;
+    while (spool__pool_pop(p, &r)) spool__result_discard(&r);
+    spool__cond_destroy(&p->changed);
+    spool__mutex_destroy(&p->lock);
+}
+
+#endif /* SPOOL_NO_THREADS */
 
 /* ======================================================================== */
 /*  Engine: the Elm loop, independent of any terminal                       */
@@ -2576,7 +2938,7 @@ static void spool__engine_add_timer(spool__engine *e, uint64_t due, int kind) {
 static void spool__cmd_discard(spool_cmd *c) {
     int i;
     if (c->kind == SPOOL__CMD_FN && c->free_fn) c->free_fn(c->data);
-    if (c->kind == SPOOL__CMD_BATCH) {
+    if (c->kind == SPOOL__CMD_BATCH || c->kind == SPOOL__CMD_SEQUENCE) {
         for (i = 0; i < c->batch_len; i++) spool__cmd_discard(&c->batch[i]);
         SPOOL_FREE(c->batch);
     }
@@ -2603,6 +2965,7 @@ static void spool__engine_run_cmd(spool__engine *e, spool_cmd *c) {
         spool__engine_add_timer(e, e->now + c->ms, c->tick_kind);
         break;
     case SPOOL__CMD_BATCH:
+    case SPOOL__CMD_SEQUENCE:
         for (i = 0; i < c->batch_len; i++) spool__engine_run_cmd(e, &c->batch[i]);
         SPOOL_FREE(c->batch);
         break;
