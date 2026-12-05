@@ -271,14 +271,30 @@ TEST(test_engine_deliver) {
     engine_start(&e, &m);
     memset(&r, 0, sizeof r);
     r.msg = spool_user_int(7, 5);
-    spool__engine_deliver(&e, &r);
+    spool__engine_deliver(&e, &r, 0);
     spool__engine_step(&e, 0);
     CHECK_EQ_INT(m.got, 5);
     memset(&r, 0, sizeof r);
     r.is_cmd = 1;
     r.cmd = spool_tick(10, 4);
-    spool__engine_deliver(&e, &r);
+    spool__engine_deliver(&e, &r, 0);
     CHECK_EQ_INT((int)e.ntimers, 1);
+    engine_end(&e);
+}
+
+/* A tick sent back by a worker is scheduled from the time it arrives, not
+ * from the last time the engine stepped. */
+TEST(test_engine_deliver_tick_uses_arrival_time) {
+    spool__engine e;
+    M m;
+    spool__result r;
+    engine_start(&e, &m);
+    memset(&r, 0, sizeof r);
+    r.is_cmd = 1;
+    r.cmd = spool_tick(10, 4);
+    spool__engine_deliver(&e, &r, 1000);
+    CHECK_EQ_INT((int)e.ntimers, 1);
+    CHECK_EQ_INT((int)e.timers[0].due, 1010);
     engine_end(&e);
 }
 
@@ -297,5 +313,6 @@ int main(void) {
     RUN(test_engine_submit_hook);
     RUN(test_engine_submit_refused);
     RUN(test_engine_deliver);
+    RUN(test_engine_deliver_tick_uses_arrival_time);
     return TEST_EXIT();
 }

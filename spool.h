@@ -2651,7 +2651,8 @@ typedef struct {
     spool__mutex lock;
     spool__cond changed;         /* new job, new result, or stopping */
     int started;                 /* threads running */
-    int stopping;                /* set by stop: also what spool_cancelled reports */
+    int stopping;                /* set by stop */
+    int quitting;                /* a sequence reached spool_quit: start nothing new */
     spool__job *jobs, *jobs_tail;
     spool__done *done, *done_tail;
     spool__thread threads[SPOOL_WORKERS];
@@ -2667,10 +2668,12 @@ static void spool__result_discard(spool__result *r) {
     else if (r->msg.type == SPOOL_MSG_USER && r->msg.user.free_fn) r->msg.user.free_fn(r->msg.user.ptr);
 }
 
+/* What spool_cancelled reports: the pool is stopping, or a quit already
+ * went back to the main thread. */
 static int spool__pool_stopping(spool__pool *p) {
     int v;
     spool__mutex_lock(&p->lock);
-    v = p->stopping;
+    v = p->stopping || p->quitting;
     spool__mutex_unlock(&p->lock);
     return v;
 }
@@ -2730,6 +2733,13 @@ static void spool__pool_run(spool__pool *p, spool_cmd *c) {
         SPOOL_FREE(c->batch);
         break;
     case SPOOL__CMD_QUIT:
+        spool__mutex_lock(&p->lock);
+        p->quitting = 1;
+        spool__mutex_unlock(&p->lock);
+        r.is_cmd = 1;
+        r.cmd = *c;
+        spool__pool_post(p, &r);
+        break;
     case SPOOL__CMD_TICK:
         r.is_cmd = 1;
         r.cmd = *c;
@@ -2745,8 +2755,9 @@ static SPOOL__THREAD_FN spool__worker(void *arg) {
     spool__mutex_lock(&p->lock);
     for (;;) {
         spool__job *j;
-        while (!p->jobs && !p->stopping) spool__cond_wait(&p->changed, &p->lock);
-        if (p->stopping) break; /* queued jobs are discarded by stop */
+        /* Once quitting, queued jobs wait here to be discarded by stop. */
+        while ((!p->jobs || p->quitting) && !p->stopping) spool__cond_wait(&p->changed, &p->lock);
+        if (p->stopping) break;
         j = p->jobs;
         p->jobs = j->next;
         if (!p->jobs) p->jobs_tail = NULL;
@@ -2832,7 +2843,7 @@ SPOOL__FN int spool__pool_wait(spool__pool *p, spool__result *out, int ms) {
     spool__mutex_lock(&p->lock);
     /* Wait in short slices so a spurious or early wake-up never shortens
      * or stretches the total much. */
-    for (step = 0; !(got = spool__pool_pop(p, out)) && step < ms; step += 10)
+    for (step = 0; (got = spool__pool_pop(p, out)) == 0 && step < ms; step += 10)
         spool__cond_wait_ms(&p->changed, &p->lock, 10);
     spool__mutex_unlock(&p->lock);
     return got;
@@ -2996,9 +3007,11 @@ static void spool__engine_run_cmd(spool__engine *e, spool_cmd *c) {
     }
 }
 
-/* Hands the engine something a worker finished: a message joins the queue,
- * a command (QUIT or TICK from a sequence) runs now. */
-SPOOL__FN void spool__engine_deliver(spool__engine *e, spool__result *r) {
+/* Hands the engine something a worker finished at time now_ms: a message
+ * joins the queue, a command (QUIT or TICK from a sequence) runs now, so a
+ * tick counts from when it was reached, not from the last step. */
+SPOOL__FN void spool__engine_deliver(spool__engine *e, spool__result *r, uint64_t now_ms) {
+    if (now_ms > e->now) e->now = now_ms;
     if (r->is_cmd) spool__engine_run_cmd(e, &r->cmd);
     else spool__engine_push(e, r->msg);
 }
@@ -3804,7 +3817,7 @@ int spool_run(const spool_program *p) {
 #ifndef SPOOL_NO_THREADS
         if (have_pool) {
             spool__result r;
-            while (spool__pool_take(&pool, &r)) spool__engine_deliver(&engine, &r);
+            while (spool__pool_take(&pool, &r)) spool__engine_deliver(&engine, &r, now);
         }
 #endif
         spool__engine_step(&engine, now);

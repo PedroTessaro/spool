@@ -187,6 +187,25 @@ TEST(test_leftover_results_freed) {
     CHECK_EQ_INT(read_counter(&frees), 1);
 }
 
+/* After a quit inside a sequence, the rest of it is dropped (as in the
+ * headless backend) and running functions see spool_cancelled(). */
+TEST(test_quit_in_sequence_stops_it) {
+    spool__pool p;
+    spool__result r;
+    reset();
+    spool__pool_init(&p, 2, NULL, NULL);
+    submit(&p, spool_cmd_fn(wait_for_cancel, NULL, NULL));
+    submit(&p, spool_sequence(2, spool_quit(), spool_cmd_fn(must_not_run, NULL, count_free)));
+    CHECK_EQ_INT(spool__pool_wait(&p, &r, 2000), 1);
+    CHECK(r.is_cmd && r.cmd.kind == SPOOL__CMD_QUIT);
+    CHECK_EQ_INT(spool__pool_wait(&p, &r, 2000), 1); /* wait_for_cancel returned */
+    CHECK_EQ_INT(read_counter(&saw_cancel), 1);
+    CHECK(read_counter(&started) != 99);
+    CHECK_EQ_INT(read_counter(&frees), 1);
+    spool__pool_stop(&p);
+    spool__pool_free(&p);
+}
+
 int main(void) {
     spool__mutex_init(&counter_lock);
     RUN(test_result_arrives);
@@ -196,6 +215,7 @@ int main(void) {
     RUN(test_cancelled_outside);
     RUN(test_zero_workers_rejects);
     RUN(test_leftover_results_freed);
+    RUN(test_quit_in_sequence_stops_it);
     spool__mutex_destroy(&counter_lock);
     return TEST_EXIT();
 }
