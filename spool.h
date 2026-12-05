@@ -8,6 +8,9 @@
  *
  * Every other file just includes "spool.h".
  *
+ * Commands run on worker threads, so on Linux link with -pthread. Define
+ * SPOOL_NO_THREADS before the include to run them on the main thread.
+ *
  * License: MIT (see the end of this file).
  */
 /* Feature-test macros must come before ANY system header. With a strict
@@ -30,7 +33,7 @@
 #include <stdint.h>
 
 #define SPOOL_VERSION_MAJOR 0
-#define SPOOL_VERSION_MINOR 3
+#define SPOOL_VERSION_MINOR 4
 #define SPOOL_VERSION_PATCH 0
 
 #ifdef __cplusplus
@@ -612,8 +615,8 @@ enum { SPOOL_OK = 0, SPOOL_ERR_NOT_TTY = 1, SPOOL_ERR_IO = 2, SPOOL_ERR_NOMEM = 
 /* ---- Headless: test programs without a terminal ---------------------------
  *
  * Runs a program in memory: send it messages, advance its clock, and inspect
- * what view drew. Commands run synchronously; time only moves when you call
- * spool_headless_advance. */
+ * what view drew. Commands run on the calling thread, in order (spool_batch
+ * included), and time only moves when you call spool_headless_advance. */
 typedef struct spool_headless spool_headless;
 
 /* Starts the program (it receives SPOOL_MSG_INIT) on a w x h screen. The

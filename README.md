@@ -33,8 +33,10 @@ int main(void) {
 ```
 
 ```sh
-cc -std=c99 counter.c -o counter && ./counter
+cc -std=c99 counter.c -o counter -pthread && ./counter
 ```
+
+On macOS and Windows `-pthread` is optional. On Linux it is needed because commands run on threads (or define `SPOOL_NO_THREADS`, see below).
 
 ## Features
 
@@ -42,6 +44,7 @@ cc -std=c99 counter.c -o counter && ./counter
 - The renderer keeps the previous frame and only writes the cells that changed, inside a synchronized-output block to avoid flicker.
 - `update` and `view` take your real model type. `SPOOL_DEFINE` generates the `void *` wrappers, so the compiler still checks the signatures.
 - `view` draws into a frame that spool owns; there is nothing to allocate or free there.
+- Commands run on a small pool of worker threads, so slow work never freezes the screen.
 - Layout by cutting rectangles, boxes with borders and titles, and word-wrapped text with alignment.
 - Components: text input, list, scrollable viewport, spinner and progress bar.
 - UTF-8 throughout, including wide characters (CJK, emoji) and combining marks.
@@ -75,7 +78,8 @@ return SPOOL_NONE;                        /* nothing */
 return spool_quit();                      /* exit the program */
 return spool_tick(1000, MY_TIMER);        /* SPOOL_MSG_TICK in 1 s (fires once) */
 return spool_cmd_fn(load_file, path, free); /* run a function, deliver its message */
-return spool_batch(2, cmd_a, cmd_b);      /* several commands, in order */
+return spool_batch(2, cmd_a, cmd_b);      /* several commands at the same time */
+return spool_sequence(2, cmd_a, cmd_b);   /* several commands, one after another */
 ```
 
 A command function returns a message, often one of your own:
@@ -91,7 +95,24 @@ static spool_msg load_file(void *path) {
 
 About ownership: once a user message reaches `update`, its pointer is yours. If it is never delivered (say the program quit first), spool calls the `free_fn` you passed. A command's `data` works the same way: spool frees it after the command runs, or if it never runs.
 
-For now commands run synchronously inside the event loop. The API leaves room to move them to a background thread later without changing user code.
+Command functions run on worker threads (4 by default, set `SPOOL_WORKERS` to change it), while the screen keeps updating and keys keep arriving. Because of that, a function must not read or change the model. Give it what it needs through `data` and send the result back as a message. `free_fn` may also be called on a worker thread.
+
+With `spool_batch` the messages arrive in whatever order the functions finish. With `spool_sequence` each function finishes, and its message is queued, before the next one starts.
+
+When the program quits, spool restores the terminal right away and then waits for the functions that are still running. Commands that had not started yet are dropped (their `data` is still freed). A long function can check `spool_cancelled()` now and then and return early:
+
+```c
+static spool_msg crunch(void *data) {
+    long i;
+    for (i = 0; i < 1000000000L; i++) {
+        if (i % 100000 == 0 && spool_cancelled()) break;
+        /* ... */
+    }
+    return spool_user_int(MSG_CRUNCHED, i);
+}
+```
+
+Define `SPOOL_NO_THREADS` before including `spool.h` to run every command on the main thread instead, in order, before the next message is handled. The headless backend always works that way, so tests stay predictable.
 
 ### Drawing
 
@@ -185,7 +206,7 @@ spool_headless_free(h);
 cmake -S . -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
-./build/counter     # also: ./build/stopwatch, ./build/showcase, ./build/layout, ./build/form
+./build/counter     # also: stopwatch, showcase, layout, form, jobs
 ```
 
 On GCC and Clang the tests are built with AddressSanitizer and UndefinedBehaviorSanitizer. CI runs on Linux, macOS and Windows.
@@ -202,7 +223,7 @@ On GCC and Clang the tests are built with AddressSanitizer and UndefinedBehavior
 1. ~~Core: terminal, input, event loop, diff renderer, commands, timers~~ (0.1)
 2. ~~Layout: cutting and splitting areas, borders, padding, wrapped and aligned text~~ (0.2)
 3. ~~Components: text input, list, spinner, progress bar, scrollable viewport~~ (0.3)
-4. Asynchronous commands on background threads (same API)
+4. ~~Asynchronous commands on background threads (same API)~~ (0.4)
 5. Mouse support
 
 ## License

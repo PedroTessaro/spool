@@ -66,6 +66,13 @@ if(NOT WIN32)
 endif()
 spool_test(test_win_utf16)
 
+# SPOOL_NO_THREADS must build without any thread API and keep commands working.
+add_executable(test_cmds_nothreads tests/test_cmds.c)
+target_compile_definitions(test_cmds_nothreads PRIVATE SPOOL_NO_THREADS)
+target_compile_options(test_cmds_nothreads PRIVATE ${SPOOL_WARNINGS} ${SPOOL_SAN_FLAGS})
+target_link_options(test_cmds_nothreads PRIVATE ${SPOOL_SAN_FLAGS})
+add_test(NAME test_cmds_nothreads COMMAND test_cmds_nothreads)
+
 # The header must also work from C++.
 add_executable(test_cpp tests/test_cpp.cpp)
 set_target_properties(test_cpp PROPERTIES CXX_STANDARD 11 CXX_STANDARD_REQUIRED ON)
@@ -78,7 +85,7 @@ target_link_libraries(test_cpp PRIVATE Threads::Threads)
 add_test(NAME test_cpp COMMAND test_cpp)
 
 if(SPOOL_BUILD_EXAMPLES)
-    foreach(example counter stopwatch showcase layout form)
+    foreach(example counter stopwatch showcase layout form jobs)
         add_executable(${example} examples/${example}.c)
         target_compile_options(${example} PRIVATE ${SPOOL_WARNINGS})
         target_link_libraries(${example} PRIVATE Threads::Threads)

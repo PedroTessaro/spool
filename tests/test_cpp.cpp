@@ -2,9 +2,13 @@
 #define SPOOL_IMPLEMENTATION
 #include "../spool.h"
 struct Model { int count; };
+static spool_msg job(void *) { return spool_user_int(1, spool_cancelled()); }
 static spool_cmd update(Model *m, spool_msg msg) {
     if (msg.type == SPOOL_MSG_KEY && msg.key.code == 'q') return spool_quit();
-    if (msg.type == SPOOL_MSG_INIT) m->count++;
+    if (msg.type == SPOOL_MSG_INIT) {
+        m->count++;
+        return spool_sequence(2, spool_cmd_fn(job, NULL, NULL), spool_batch(1, spool_cmd_fn(job, NULL, NULL)));
+    }
     return SPOOL_NONE;
 }
 static void view(const Model *m, spool_frame *f) {
