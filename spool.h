@@ -2643,7 +2643,7 @@ typedef struct spool__done {
  * Every field below `lock` is shared and only touched with lock held. */
 typedef struct {
     int workers;                 /* threads to start */
-    void (*wake)(void *ctx);     /* called after each result is queued */
+    void (*wake)(void *ctx);     /* called (with lock held) after each result */
     void *wake_ctx;
     spool__mutex lock;
     spool__cond changed;         /* new job, new result, or stopping */
@@ -2691,8 +2691,18 @@ static void spool__pool_post(spool__pool *p, spool__result *r) {
     else p->done = d;
     p->done_tail = d;
     spool__cond_broadcast(&p->changed);
-    spool__mutex_unlock(&p->lock);
+    /* Under the lock, so set_wake can guarantee no call is in flight. */
     if (p->wake) p->wake(p->wake_ctx);
+    spool__mutex_unlock(&p->lock);
+}
+
+/* Changes (or, with NULL, removes) the wake callback. Once this returns, the
+ * old callback is never called again. */
+SPOOL__FN void spool__pool_set_wake(spool__pool *p, void (*wake)(void *), void *ctx) {
+    spool__mutex_lock(&p->lock);
+    p->wake = wake;
+    p->wake_ctx = ctx;
+    spool__mutex_unlock(&p->lock);
 }
 
 /* Runs one job on a worker thread. Functions run here; a sequence walks its
@@ -3518,6 +3528,7 @@ typedef struct spool__term {
     UINT old_in_cp, old_out_cp;
     int active;
     uint16_t pending_high;
+    HANDLE wake;           /* set by worker threads to wake the loop */
 } spool__term;
 
 static spool__term *volatile spool__active_term = NULL;
@@ -3589,6 +3600,7 @@ SPOOL__FN int spool__term_enter(spool__term *t, int in_fd, int out_fd) {
     }
     SetConsoleCP(CP_UTF8);
     SetConsoleOutputCP(CP_UTF8);
+    t->wake = CreateEventW(NULL, FALSE, FALSE, NULL); /* auto-reset */
 
     t->active = 1;
     spool__active_term = t;
@@ -3607,6 +3619,8 @@ SPOOL__FN void spool__term_leave(spool__term *t) {
     if (spool__active_term == t) spool__active_term = NULL;
     spool__win_restore(t);
     SetConsoleCtrlHandler(spool__ctrl_handler, FALSE);
+    if (t->wake) CloseHandle(t->wake);
+    t->wake = NULL;
 }
 
 SPOOL__FN int spool__term_size(spool__term *t, int *w, int *h) {
@@ -3626,8 +3640,13 @@ SPOOL__FN int spool__term_read(spool__term *t, char *buf, size_t cap, int timeou
     INPUT_RECORD recs[32];
     DWORD count = 0, i, max;
     size_t len = 0;
-    DWORD wait = WaitForSingleObject(t->in, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
-    if (wait == WAIT_TIMEOUT) return 0;
+    HANDLE handles[2];
+    DWORD wait;
+    handles[0] = t->in;
+    handles[1] = t->wake;
+    wait = WaitForMultipleObjects(t->wake ? 2 : 1, handles, FALSE,
+                                  timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+    if (wait == WAIT_TIMEOUT || wait == WAIT_OBJECT_0 + 1) return 0; /* timeout or worker */
     if (wait != WAIT_OBJECT_0) return -1;
     /* Each record can produce up to 8 bytes; never read more than fits. */
     max = (DWORD)(cap / 8);
@@ -3661,6 +3680,26 @@ SPOOL__FN uint64_t spool__now_ms(void) {
 }
 
 #endif /* _WIN32 */
+
+#ifndef SPOOL_NO_THREADS
+/* Called by the worker pool (from a worker thread) when a result is ready:
+ * makes spool__term_read return so the loop picks it up. */
+static void spool__term_wake(void *ctx) {
+    spool__term *t = (spool__term *)ctx;
+#ifdef _WIN32
+    SetEvent(t->wake);
+#else
+    char c = 1;
+    ssize_t r = write(t->wake[1], &c, 1); /* non-blocking: a full pipe is awake anyway */
+    (void)r;
+#endif
+}
+
+/* The engine's submit hook: hand the command to the pool. */
+static int spool__submit_to_pool(void *ctx, spool_cmd *c) {
+    return spool__pool_submit((spool__pool *)ctx, c);
+}
+#endif
 
 /* ======================================================================== */
 /*  spool_run: the real event loop                                          */
@@ -3716,6 +3755,10 @@ int spool_run(const spool_program *p) {
     uint64_t last_render = 0, pending_since = 0;
     spool_color_mode mode;
     int w, h, rc;
+#ifndef SPOOL_NO_THREADS
+    spool__pool pool;
+    int have_pool = 0;
+#endif
 #ifdef _WIN32
     const int in_fd = 0, out_fd = 1;
 #else
@@ -3730,17 +3773,37 @@ int spool_run(const spool_program *p) {
 #else
     mode = spool__detect_color_mode(spool__getenv("NO_COLOR"), spool__getenv("COLORTERM"), spool__getenv("TERM"));
 #endif
+#ifndef SPOOL_NO_THREADS
+    /* Before engine init: INIT's command may already want a worker. If the
+     * pool can't be set up, commands simply run on this thread. */
+    if (spool__pool_init(&pool, SPOOL_WORKERS, spool__term_wake, &term) == 0) have_pool = 1;
+#endif
     if (spool__engine_init(&engine, p, w, h) != 0) {
         spool__term_leave(&term);
         spool__engine_destroy(&engine);
+#ifndef SPOOL_NO_THREADS
+        if (have_pool) spool__pool_free(&pool);
+#endif
         return SPOOL_ERR_NOMEM;
     }
+#ifndef SPOOL_NO_THREADS
+    if (have_pool) {
+        engine.submit = spool__submit_to_pool;
+        engine.submit_ctx = &pool;
+    }
+#endif
 
     for (;;) {
         uint64_t now = spool__now_ms();
         long timeout;
         int resized = 0, n, final;
 
+#ifndef SPOOL_NO_THREADS
+        if (have_pool) {
+            spool__result r;
+            while (spool__pool_take(&pool, &r)) spool__engine_deliver(&engine, &r);
+        }
+#endif
         spool__engine_step(&engine, now);
         if (engine.quit) break;
 
@@ -3796,7 +3859,18 @@ int spool_run(const spool_program *p) {
         if (input_len > 0 && n > 0) pending_since = spool__now_ms();
     }
 
+    /* Give the terminal back first, so the user isn't left looking at a
+     * frozen screen while running commands finish. */
+#ifndef SPOOL_NO_THREADS
+    if (have_pool) spool__pool_set_wake(&pool, NULL, NULL); /* the wake pipe closes now */
+#endif
     spool__term_leave(&term);
+#ifndef SPOOL_NO_THREADS
+    if (have_pool) {
+        spool__pool_stop(&pool);  /* waits for running functions */
+        spool__pool_free(&pool);  /* frees results nobody will see */
+    }
+#endif
     spool__engine_destroy(&engine);
     spool__buf_free(&out);
     return rc;

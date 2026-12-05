@@ -5,6 +5,7 @@
 #include "test.h"
 
 #include <poll.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #if defined(__APPLE__)
 #  include <util.h>
@@ -99,8 +100,137 @@ TEST(test_run_not_tty) {
     if (WIFEXITED(status)) CHECK_EQ_INT(WEXITSTATUS(status), SPOOL_ERR_NOT_TTY);
 }
 
+/* ---- a program with a slow command ----------------------------------------- */
+
+enum { SLOW_IGNORES_CANCEL, SLOW_STOPS_ON_CANCEL };
+
+typedef struct {
+    int slow_kind;
+    int keys;
+    int done;
+} Slow;
+
+/* Takes 400 ms, or up to 2 s unless the program quits first. */
+static spool_msg slow_job(void *data) {
+    int kind = *(int *)data, i;
+    if (kind == SLOW_IGNORES_CANCEL) {
+        spool__sleep_ms(400);
+    } else {
+        for (i = 0; i < 200 && !spool_cancelled(); i++) spool__sleep_ms(10);
+    }
+    return spool_user_int(1, 1);
+}
+
+static spool_cmd slow_update(void *model, spool_msg msg) {
+    Slow *m = (Slow *)model;
+    if (msg.type == SPOOL_MSG_INIT) return spool_cmd_fn(slow_job, &m->slow_kind, NULL);
+    if (msg.type == SPOOL_MSG_USER) m->done = 1;
+    if (msg.type == SPOOL_MSG_KEY) {
+        if (msg.key.code == 'q') return spool_quit();
+        m->keys++;
+    }
+    return SPOOL_NONE;
+}
+
+static void slow_view(const void *model, spool_frame *f) {
+    const Slow *m = (const Slow *)model;
+    spool_print(f, 0, 0, "waiting");
+    if (m->keys) spool_print(f, 0, 1, "KEY");
+    if (m->done) spool_print(f, 0, 2, "DONE");
+}
+
+static long long now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+static pid_t start_slow(int kind) {
+    int slave_fd;
+    pid_t pid;
+    struct winsize ws;
+    memset(&ws, 0, sizeof ws);
+    ws.ws_col = 40;
+    ws.ws_row = 10;
+    if (openpty(&master_fd, &slave_fd, NULL, NULL, &ws) != 0) return -1;
+    pid = fork();
+    if (pid == 0) {
+        Slow m;
+        spool_program p;
+        memset(&m, 0, sizeof m);
+        m.slow_kind = kind;
+        p.model = &m;
+        p.update = slow_update;
+        p.view = slow_view;
+        close(master_fd);
+        dup2(slave_fd, 0);
+        dup2(slave_fd, 1);
+        _exit(spool_run(&p));
+    }
+    close(slave_fd);
+    screen_len = 0;
+    screen[0] = '\0';
+    return pid;
+}
+
+TEST(test_slow_command_does_not_block) {
+    int status = 0;
+    pid_t pid = start_slow(SLOW_IGNORES_CANCEL);
+    CHECK(pid > 0);
+    if (pid <= 0) return;
+    CHECK(wait_for("waiting"));
+    CHECK_EQ_INT(write(master_fd, "x", 1), 1);
+    CHECK(wait_for("KEY"));
+    CHECK(strstr(screen, "DONE") == NULL); /* the key got through first */
+    CHECK(wait_for("DONE"));
+    CHECK_EQ_INT(write(master_fd, "q", 1), 1);
+    CHECK(wait_for("\x1b[?1049l"));
+    waitpid(pid, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == SPOOL_OK);
+    close(master_fd);
+}
+
+TEST(test_quit_cancels_command) {
+    int status = 0;
+    long long t0;
+    pid_t pid = start_slow(SLOW_STOPS_ON_CANCEL);
+    CHECK(pid > 0);
+    if (pid <= 0) return;
+    CHECK(wait_for("waiting"));
+    t0 = now_ms();
+    CHECK_EQ_INT(write(master_fd, "q", 1), 1);
+    CHECK(wait_for("\x1b[?1049l"));
+    waitpid(pid, &status, 0);
+    CHECK(now_ms() - t0 < 1000); /* the command saw spool_cancelled() */
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == SPOOL_OK);
+    close(master_fd);
+}
+
+/* The terminal comes back right away; the process waits for the command. */
+TEST(test_quit_restores_then_waits) {
+    int status = 0;
+    long long t0, restored, exited;
+    pid_t pid = start_slow(SLOW_IGNORES_CANCEL);
+    CHECK(pid > 0);
+    if (pid <= 0) return;
+    CHECK(wait_for("waiting"));
+    t0 = now_ms();
+    CHECK_EQ_INT(write(master_fd, "q", 1), 1);
+    CHECK(wait_for("\x1b[?1049l"));
+    restored = now_ms();
+    waitpid(pid, &status, 0);
+    exited = now_ms();
+    CHECK(restored - t0 < 200);
+    CHECK(exited - t0 >= 250);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == SPOOL_OK);
+    close(master_fd);
+}
+
 int main(void) {
     RUN(test_run_counter);
     RUN(test_run_not_tty);
+    RUN(test_slow_command_does_not_block);
+    RUN(test_quit_cancels_command);
+    RUN(test_quit_restores_then_waits);
     return TEST_EXIT();
 }
