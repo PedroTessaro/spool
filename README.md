@@ -95,7 +95,7 @@ static spool_msg load_file(void *path) {
 
 About ownership: once a user message reaches `update`, its pointer is yours. If it is never delivered (say the program quit first), spool calls the `free_fn` you passed. A command's `data` works the same way: spool frees it after the command runs, or if it never runs.
 
-Command functions run on worker threads (4 by default, set `SPOOL_WORKERS` to change it), while the screen keeps updating and keys keep arriving. Because of that, a function must not read or change the model. Give it what it needs through `data` and send the result back as a message. `free_fn` may also be called on a worker thread.
+Command functions run on worker threads (4 by default; define `SPOOL_WORKERS` to change it, 0 runs them on the main thread), while the screen keeps updating and keys keep arriving. Because of that, a function must not read or change the model. Give it what it needs through `data` and send the result back as a message. `free_fn` may also be called on a worker thread.
 
 With `spool_batch` the messages arrive in whatever order the functions finish. With `spool_sequence` each function finishes, and its message is queued, before the next one starts.
 

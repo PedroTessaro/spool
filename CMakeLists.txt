@@ -73,6 +73,14 @@ target_compile_options(test_cmds_nothreads PRIVATE ${SPOOL_WARNINGS} ${SPOOL_SAN
 target_link_options(test_cmds_nothreads PRIVATE ${SPOOL_SAN_FLAGS})
 add_test(NAME test_cmds_nothreads COMMAND test_cmds_nothreads)
 
+# SPOOL_WORKERS=0 is allowed: commands then run on the main thread.
+add_executable(test_pool_zero_workers tests/test_pool.c)
+target_compile_definitions(test_pool_zero_workers PRIVATE SPOOL_WORKERS=0 TEST_ZERO_WORKERS)
+target_compile_options(test_pool_zero_workers PRIVATE ${SPOOL_WARNINGS} ${SPOOL_SAN_FLAGS})
+target_link_options(test_pool_zero_workers PRIVATE ${SPOOL_SAN_FLAGS})
+target_link_libraries(test_pool_zero_workers PRIVATE Threads::Threads)
+add_test(NAME test_pool_zero_workers COMMAND test_pool_zero_workers)
+
 # The header must also work from C++.
 add_executable(test_cpp tests/test_cpp.cpp)
 set_target_properties(test_cpp PROPERTIES CXX_STANDARD 11 CXX_STANDARD_REQUIRED ON)

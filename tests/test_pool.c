@@ -206,8 +206,62 @@ TEST(test_quit_in_sequence_stops_it) {
     spool__pool_free(&p);
 }
 
+/* spool_cancelled from a thread that is not a worker (the user's own),
+ * while pools come and go. Checked for races under ThreadSanitizer. */
+static int poll_done;
+static SPOOL__THREAD_FN poll_cancelled(void *arg) {
+    int seen = 0;
+    (void)arg;
+    while (!read_counter(&poll_done)) seen |= spool_cancelled();
+    (void)seen;
+    return 0;
+}
+
+TEST(test_cancelled_from_other_thread) {
+    spool__thread t;
+    int round;
+    reset();
+    poll_done = 0;
+    CHECK_EQ_INT(spool__thread_start(&t, poll_cancelled, NULL), 0);
+    for (round = 0; round < 20; round++) {
+        spool__pool p;
+        spool__result r;
+        spool__pool_init(&p, 2, NULL, NULL);
+        submit(&p, spool_cmd_fn(return_seven, NULL, NULL));
+        spool__pool_wait(&p, &r, 2000);
+        spool__pool_stop(&p);
+        spool__pool_free(&p);
+    }
+    spool__mutex_lock(&counter_lock);
+    poll_done = 1;
+    spool__mutex_unlock(&counter_lock);
+    spool__thread_join(t);
+}
+
+#ifdef TEST_ZERO_WORKERS
+/* With SPOOL_WORKERS 0 the pool never starts threads and refuses every
+ * command, so spool_run runs them on the main thread. */
+TEST(test_workers_macro_zero) {
+    spool__pool p;
+    spool_cmd c = spool_cmd_fn(return_seven, NULL, count_free);
+    reset();
+    spool__pool_init(&p, 4, NULL, NULL);
+    CHECK_EQ_INT(spool__pool_submit(&p, &c), -1);
+    spool__cmd_discard(&c);
+    CHECK_EQ_INT(read_counter(&frees), 1);
+    spool__pool_stop(&p);
+    spool__pool_free(&p);
+}
+#endif
+
 int main(void) {
     spool__mutex_init(&counter_lock);
+#ifdef TEST_ZERO_WORKERS
+    RUN(test_workers_macro_zero);
+    RUN(test_cancelled_outside);
+    spool__mutex_destroy(&counter_lock);
+    return TEST_EXIT();
+#endif
     RUN(test_result_arrives);
     RUN(test_runs_in_parallel);
     RUN(test_sequence_order);
@@ -216,6 +270,7 @@ int main(void) {
     RUN(test_zero_workers_rejects);
     RUN(test_leftover_results_freed);
     RUN(test_quit_in_sequence_stops_it);
+    RUN(test_cancelled_from_other_thread);
     spool__mutex_destroy(&counter_lock);
     return TEST_EXIT();
 }

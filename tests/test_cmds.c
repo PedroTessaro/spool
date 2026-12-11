@@ -193,13 +193,14 @@ TEST(test_sequence_discard_frees) {
 
 /* ---- the engine's submit hook (what spool_run uses for threads) ---------- */
 
-static int hooked_fn, hooked_seq, refuse;
+static int hooked_fn, hooked_seq, refuse, refuse_seq;
 static spool_cmd kept[8];
 static int nkept;
 
 static int fake_submit(void *ctx, spool_cmd *c) {
     (void)ctx;
     if (refuse) return -1;
+    if (refuse == 0 && refuse_seq && c->kind == SPOOL__CMD_SEQUENCE) return -1;
     if (c->kind == SPOOL__CMD_FN) hooked_fn++;
     if (c->kind == SPOOL__CMD_SEQUENCE) hooked_seq++;
     if (nkept < 8) kept[nkept++] = *c;
@@ -216,7 +217,7 @@ static void engine_start(spool__engine *e, M *m) {
     spool__engine_init(e, &p, 10, 2);
     spool__engine_step(e, 0);
     e->submit = fake_submit;
-    hooked_fn = hooked_seq = refuse = nkept = 0;
+    hooked_fn = hooked_seq = refuse = refuse_seq = nkept = 0;
     data_freed = fn_ran = 0;
 }
 
@@ -282,6 +283,24 @@ TEST(test_engine_deliver) {
     engine_end(&e);
 }
 
+/* A sequence the hook refused runs here, in order: its functions must not
+ * be handed to the hook one by one, or they could run out of order. */
+TEST(test_refused_sequence_stays_in_order) {
+    spool__engine e;
+    M m;
+    spool_cmd c;
+    engine_start(&e, &m);
+    m.scenario = S_SEQUENCE;
+    refuse_seq = 1;
+    c = spool_sequence(2, spool_cmd_fn(make_a, NULL, NULL), spool_cmd_fn(make_b, NULL, NULL));
+    spool__engine_run_cmd(&e, &c);
+    CHECK_EQ_INT(hooked_fn, 0);
+    CHECK_EQ_INT(fn_ran, 2);
+    spool__engine_step(&e, 0);
+    CHECK(m.nseq == 2 && m.seq[0] == 'A' && m.seq[1] == 'B');
+    engine_end(&e);
+}
+
 /* A tick sent back by a worker is scheduled from the time it arrives, not
  * from the last time the engine stepped. */
 TEST(test_engine_deliver_tick_uses_arrival_time) {
@@ -314,5 +333,6 @@ int main(void) {
     RUN(test_engine_submit_refused);
     RUN(test_engine_deliver);
     RUN(test_engine_deliver_tick_uses_arrival_time);
+    RUN(test_refused_sequence_stays_in_order);
     return TEST_EXIT();
 }
