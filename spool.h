@@ -238,6 +238,9 @@ spool_rect spool_rect_pad(spool_rect r, int top, int right, int bottom, int left
 /* A w x h rect centered in r (w and h are clamped to r's size). */
 spool_rect spool_rect_center(spool_rect r, int w, int h);
 
+/* 1 if the cell (x, y) is inside r: for hit-testing mouse clicks. */
+int spool_rect_contains(spool_rect r, int x, int y);
+
 /* ---- Boxes ------------------------------------------------------------------ */
 
 typedef enum {
@@ -286,7 +289,8 @@ typedef enum {
     SPOOL_MSG_KEY,    /* msg.key */
     SPOOL_MSG_RESIZE, /* msg.size: sent at startup and on every resize */
     SPOOL_MSG_TICK,   /* msg.tick */
-    SPOOL_MSG_USER    /* msg.user: your own messages */
+    SPOOL_MSG_USER,   /* msg.user: your own messages */
+    SPOOL_MSG_MOUSE   /* msg.mouse: only after spool_mouse() turned it on */
 } spool_msg_type;
 
 /* Modifier keys, combined with |. */
@@ -323,6 +327,36 @@ typedef struct {
     int width, height;
 } spool_size;
 
+/* Mouse buttons and what happened to them. The wheel arrives as a PRESS of
+ * WHEEL_UP or WHEEL_DOWN. MOTION carries the held button (NONE when just
+ * hovering). Some terminals don't say which button was released: NONE. */
+typedef enum {
+    SPOOL_MOUSE_NONE,
+    SPOOL_MOUSE_LEFT,
+    SPOOL_MOUSE_MIDDLE,
+    SPOOL_MOUSE_RIGHT,
+    SPOOL_MOUSE_WHEEL_UP,
+    SPOOL_MOUSE_WHEEL_DOWN
+} spool_mouse_button;
+
+typedef enum { SPOOL_MOUSE_PRESS, SPOOL_MOUSE_RELEASE, SPOOL_MOUSE_MOTION } spool_mouse_action;
+
+/* What spool_mouse() asks the terminal to report. Each mode includes the
+ * ones before it. */
+typedef enum {
+    SPOOL_MOUSE_OFF,     /* nothing (the default): the terminal selects text */
+    SPOOL_MOUSE_CLICKS,  /* button presses, releases and the wheel */
+    SPOOL_MOUSE_DRAG,    /* also motion while a button is held */
+    SPOOL_MOUSE_ALL      /* also motion with no button (hover) */
+} spool_mouse_mode;
+
+typedef struct {
+    int x, y;                  /* cell, 0-based, like spool_print */
+    spool_mouse_button button;
+    spool_mouse_action action;
+    unsigned mods;             /* SPOOL_MOD_* */
+} spool_mouse_event;
+
 typedef struct {
     int kind;          /* the kind you gave spool_tick */
     uint64_t time_ms;  /* when it fired, in milliseconds (monotonic clock) */
@@ -348,10 +382,15 @@ typedef struct {
     spool_size size;
     spool_tick_msg tick;
     spool_user_data user;
+    spool_mouse_event mouse;
 } spool_msg;
 
 /* Builds a key message (handy for tests). */
 spool_msg spool_key_msg(uint32_t code, unsigned mods);
+
+/* Builds a mouse message (handy for tests). */
+spool_msg spool_mouse_msg(int x, int y, spool_mouse_button button, spool_mouse_action action,
+                          unsigned mods);
 
 /* ---- Commands -------------------------------------------------------------
  *
@@ -1388,6 +1427,11 @@ spool_rect spool_rect_pad(spool_rect r, int top, int right, int bottom, int left
     return r;
 }
 
+int spool_rect_contains(spool_rect r, int x, int y) {
+    return r.w > 0 && r.h > 0 && x >= r.x && y >= r.y && (long long)x < (long long)r.x + r.w &&
+           (long long)y < (long long)r.y + r.h;
+}
+
 spool_rect spool_rect_center(spool_rect r, int w, int h) {
     spool_rect c;
     w = spool__clamp_size(w, r.w);
@@ -2251,6 +2295,127 @@ spool_msg spool_key_msg(uint32_t code, unsigned mods) {
     return m;
 }
 
+spool_msg spool_mouse_msg(int x, int y, spool_mouse_button button, spool_mouse_action action,
+                          unsigned mods) {
+    spool_msg m;
+    memset(&m, 0, sizeof m);
+    m.type = SPOOL_MSG_MOUSE;
+    m.mouse.x = x;
+    m.mouse.y = y;
+    m.mouse.button = button;
+    m.mouse.action = action;
+    m.mouse.mods = mods;
+    return m;
+}
+
+/* Turns xterm's button byte into a mouse message. The low two bits are the
+ * button (3 = none), +4 shift, +8 alt, +16 ctrl, +32 motion, +64 wheel.
+ * x and y arrive 1-based. Returns 0 for things we don't report
+ * (horizontal wheel). */
+static int spool__mouse_from_xterm(int cb, long x, long y, int release, spool_msg *out) {
+    static const spool_mouse_button buttons[4] = {SPOOL_MOUSE_LEFT, SPOOL_MOUSE_MIDDLE,
+                                                   SPOOL_MOUSE_RIGHT, SPOOL_MOUSE_NONE};
+    spool_mouse_button button;
+    spool_mouse_action action;
+    unsigned mods = 0;
+    if (cb & 4) mods |= SPOOL_MOD_SHIFT;
+    if (cb & 8) mods |= SPOOL_MOD_ALT;
+    if (cb & 16) mods |= SPOOL_MOD_CTRL;
+    if (cb & 64) {
+        if ((cb & 3) > 1) return 0;
+        button = (cb & 3) == 0 ? SPOOL_MOUSE_WHEEL_UP : SPOOL_MOUSE_WHEEL_DOWN;
+        action = SPOOL_MOUSE_PRESS;
+    } else {
+        button = buttons[cb & 3];
+        if (release) action = SPOOL_MOUSE_RELEASE;
+        else if (cb & 32) action = SPOOL_MOUSE_MOTION;
+        else if (button == SPOOL_MOUSE_NONE) action = SPOOL_MOUSE_RELEASE; /* X10 release */
+        else action = SPOOL_MOUSE_PRESS;
+    }
+    *out = spool_mouse_msg(x > 1 ? (int)(x - 1) : 0, y > 1 ? (int)(y - 1) : 0, button, action, mods);
+    return 1;
+}
+
+/* SGR mouse report: ESC [ < b ; x ; y (M = press/motion, m = release). */
+static size_t spool__parse_sgr_mouse(const unsigned char *b, size_t len, int final,
+                                     spool_msg *out) {
+    long params[3] = {0, 0, 0};
+    int n = 1, bad = 0;
+    size_t i = 3;
+    for (; i < len && b[i] >= 0x30 && b[i] <= 0x3F; i++) {
+        if (b[i] >= '0' && b[i] <= '9') {
+            if (n <= 3 && params[n - 1] < 100000) params[n - 1] = params[n - 1] * 10 + (b[i] - '0');
+        } else if (b[i] == ';') {
+            n++;
+        } else {
+            bad = 1;
+        }
+    }
+    if (i >= len) {
+        if (!final) return 0;
+        out->type = SPOOL_MSG_NONE;
+        return len;
+    }
+    out->type = SPOOL_MSG_NONE;
+    if (b[i] != 'M' && b[i] != 'm') return b[i] >= 0x40 && b[i] <= 0x7E ? i + 1 : i;
+    if (bad || n != 3) return i + 1;
+    if (!spool__mouse_from_xterm((int)(params[0] & 0x7F), params[1], params[2], b[i] == 'm', out))
+        out->type = SPOOL_MSG_NONE;
+    return i + 1;
+}
+
+/* Old X10 report: ESC [ M then three bytes, each value + 32. */
+static size_t spool__parse_x10_mouse(const unsigned char *b, size_t len, int final,
+                                     spool_msg *out) {
+    if (len < 6) {
+        if (!final) return 0;
+        out->type = SPOOL_MSG_NONE;
+        return len;
+    }
+    if (!spool__mouse_from_xterm((b[3] - 32) & 0x7F, (long)b[4] - 32, (long)b[5] - 32, 0, out))
+        out->type = SPOOL_MSG_NONE;
+    return 6;
+}
+
+/* The Windows console reports the mouse as records, not bytes. This writes
+ * the SGR sequence a terminal would have sent for one record, so the same
+ * parser handles both. x, y: 0-based, relative to the visible window.
+ * buttons, flags, ctrl: the record's dwButtonState, dwEventFlags and
+ * dwControlKeyState. *held tracks the buttons down so far. Returns the
+ * number of bytes written to out (at least 32 bytes), 0 if nothing to say. */
+SPOOL__FN size_t spool__win_mouse_sgr(int x, int y, unsigned long buttons, unsigned long flags,
+                                      unsigned long ctrl, unsigned *held, int mode, char *out) {
+    /* Windows button bits: 1 left, 2 right, 4 middle -> xterm 0, 2, 1. */
+    static const int xterm_button[3] = {0, 2, 1};
+    unsigned now = (unsigned)(buttons & 7u), changed = now ^ *held;
+    int cb, i, release = 0, mods = 0;
+    if (ctrl & 0x10u) mods |= 4;           /* SHIFT_PRESSED */
+    if (ctrl & 0x03u) mods |= 8;           /* RIGHT_ALT / LEFT_ALT */
+    if (ctrl & 0x0Cu) mods |= 16;          /* RIGHT_CTRL / LEFT_CTRL */
+    if (mode <= SPOOL_MOUSE_OFF) return 0;
+    if (flags & 8u) return 0;              /* horizontal wheel */
+    if (flags & 4u) {                      /* wheel: direction in the high word */
+        cb = 64 + ((buttons >> 16) & 0x8000u ? 1 : 0);
+    } else if (changed) {                  /* press or release (also double click) */
+        for (i = 0; i < 3 && !(changed & (1u << i)); i++) {}
+        *held ^= 1u << i;
+        release = !(now & (1u << i));
+        cb = xterm_button[i];
+    } else if (flags & 1u) {               /* motion */
+        if (mode < SPOOL_MOUSE_ALL && !now) return 0;
+        if (mode < SPOOL_MOUSE_DRAG) return 0;
+        if (now & 1u) cb = 32;
+        else if (now & 4u) cb = 33;
+        else if (now & 2u) cb = 34;
+        else cb = 35;
+    } else {
+        return 0;
+    }
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    return (size_t)snprintf(out, 32, "\x1b[<%d;%d;%d%c", cb + mods, x + 1, y + 1, release ? 'm' : 'M');
+}
+
 /* Maps the number in "ESC [ n ~" to a key (0 if unknown). */
 static uint32_t spool__tilde_key(int n) {
     switch (n) {
@@ -2306,6 +2471,8 @@ static size_t spool__parse_csi(const unsigned char *b, size_t len, int final,
     unsigned char fin;
     uint32_t key = 0;
 
+    if (len > 2 && b[2] == '<') return spool__parse_sgr_mouse(b, len, final, out);
+    if (len > 2 && b[2] == 'M') return spool__parse_x10_mouse(b, len, final, out);
     while (i < len && b[i] >= 0x30 && b[i] <= 0x3F) {
         if (b[i] >= '0' && b[i] <= '9') {
             if (nparams == 0) nparams = 1;
