@@ -32,7 +32,7 @@ typedef struct {
 } M;
 
 enum { S_FN, S_TICK, S_TICK_REPEAT, S_BATCH, S_UNDELIVERED, S_AFTER_QUIT, S_PLAIN, S_SEQUENCE,
-       S_SEQUENCE_AFTER_QUIT };
+       S_SEQUENCE_AFTER_QUIT, S_MOUSE, S_MOUSE_AFTER_QUIT };
 
 static int dummy;
 
@@ -54,6 +54,8 @@ static spool_cmd upd(void *model, spool_msg msg) {
             return spool_batch(2, spool_quit(),
                                spool_sequence(2, spool_cmd_fn(make_42, &dummy, count_data_free),
                                               spool_cmd_fn(make_42, &dummy, count_data_free)));
+        case S_MOUSE: return spool_batch(2, spool_mouse(SPOOL_MOUSE_CLICKS), spool_mouse(SPOOL_MOUSE_DRAG));
+        case S_MOUSE_AFTER_QUIT: return spool_batch(2, spool_quit(), spool_mouse(SPOOL_MOUSE_ALL));
         default: return SPOOL_NONE;
         }
     }
@@ -189,6 +191,27 @@ TEST(test_sequence_discard_frees) {
     CHECK_EQ_INT(fn_ran, 0);
     CHECK_EQ_INT(data_freed, 2);
     spool_headless_free(h);
+}
+
+TEST(test_mouse_mode_headless) {
+    M m;
+    spool_headless *h = start(&m, S_PLAIN);
+    CHECK_EQ_INT(spool_headless_mouse(h), SPOOL_MOUSE_OFF);
+    spool_headless_free(h);
+    h = start(&m, S_MOUSE);
+    CHECK_EQ_INT(spool_headless_mouse(h), SPOOL_MOUSE_DRAG); /* the last one wins */
+    spool_headless_free(h);
+    h = start(&m, S_MOUSE_AFTER_QUIT);
+    CHECK_EQ_INT(spool_headless_mouse(h), SPOOL_MOUSE_OFF);
+    spool_headless_free(h);
+}
+
+TEST(test_mouse_mode_out_of_range) {
+    spool_cmd c = spool_mouse((spool_mouse_mode)42);
+    spool_cmd d = spool_mouse((spool_mouse_mode)-1);
+    CHECK_EQ_INT(c.kind, SPOOL__CMD_MOUSE);
+    CHECK_EQ_INT(c.tick_kind, SPOOL_MOUSE_ALL);
+    CHECK_EQ_INT(d.tick_kind, SPOOL_MOUSE_OFF);
 }
 
 /* ---- the engine's submit hook (what spool_run uses for threads) ---------- */
@@ -334,5 +357,7 @@ int main(void) {
     RUN(test_engine_deliver);
     RUN(test_engine_deliver_tick_uses_arrival_time);
     RUN(test_refused_sequence_stays_in_order);
+    RUN(test_mouse_mode_headless);
+    RUN(test_mouse_mode_out_of_range);
     return TEST_EXIT();
 }

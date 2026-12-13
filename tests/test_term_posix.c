@@ -195,6 +195,35 @@ TEST(test_user_handler_runs_and_terminal_recovers) {
     close_pty();
 }
 
+/* Mouse reporting is turned off whenever the terminal is given back (here,
+ * a signal the program handles) and back on when spool takes it again. */
+TEST(test_mouse_off_and_back_on) {
+    pid_t pid;
+    int status = 0;
+    const char *out, *off, *on_again;
+    open_pty();
+    pid = fork();
+    if (pid == 0) {
+        spool__term t;
+        signal(SIGTERM, user_handler);
+        if (spool__term_enter(&t, slave_fd, slave_fd) != SPOOL_OK) _exit(3);
+        spool__term_set_mouse(&t, SPOOL_MOUSE_DRAG);
+        raise(SIGTERM);
+        _exit(0);
+    }
+    waitpid(pid, &status, 0);
+    out = drain_master();
+    CHECK(strstr(out, "\x1b[?1002h") != NULL);
+    off = strstr(out, "\x1b[?1049l");             /* given back... */
+    CHECK(off != NULL);
+    if (off) {
+        CHECK(strstr(out, "\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l") != NULL);
+        on_again = strstr(off, "\x1b[?1002h");     /* ...and taken again */
+        CHECK(on_again != NULL);
+    }
+    close_pty();
+}
+
 int main(void) {
     RUN(test_ignored_signal_stays_ignored);
     RUN(test_user_handler_runs_and_terminal_recovers);
@@ -202,5 +231,6 @@ int main(void) {
     RUN(test_not_tty);
     RUN(test_read_and_size);
     RUN(test_sigterm_restores);
+    RUN(test_mouse_off_and_back_on);
     return TEST_EXIT();
 }

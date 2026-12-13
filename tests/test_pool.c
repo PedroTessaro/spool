@@ -238,6 +238,18 @@ TEST(test_cancelled_from_other_thread) {
     spool__thread_join(t);
 }
 
+TEST(test_mouse_in_sequence_comes_back) {
+    spool__pool p;
+    spool__result r;
+    reset();
+    spool__pool_init(&p, 1, NULL, NULL);
+    submit(&p, spool_sequence(1, spool_mouse(SPOOL_MOUSE_ALL)));
+    CHECK_EQ_INT(spool__pool_wait(&p, &r, 2000), 1);
+    CHECK(r.is_cmd && r.cmd.kind == SPOOL__CMD_MOUSE && r.cmd.tick_kind == SPOOL_MOUSE_ALL);
+    spool__pool_stop(&p);
+    spool__pool_free(&p);
+}
+
 #ifdef TEST_ZERO_WORKERS
 /* With SPOOL_WORKERS 0 the pool never starts threads and refuses every
  * command, so spool_run runs them on the main thread. */
@@ -271,6 +283,7 @@ int main(void) {
     RUN(test_leftover_results_freed);
     RUN(test_quit_in_sequence_stops_it);
     RUN(test_cancelled_from_other_thread);
+    RUN(test_mouse_in_sequence_comes_back);
     spool__mutex_destroy(&counter_lock);
     return TEST_EXIT();
 }

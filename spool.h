@@ -429,6 +429,12 @@ spool_cmd spool_cmd_fn(spool_msg (*fn)(void *data), void *data, void (*free_fn)(
  * once: to repeat, return spool_tick again when you handle the tick. */
 spool_cmd spool_tick(uint64_t ms, int kind);
 
+/* Turns mouse reporting on (or off, with SPOOL_MOUSE_OFF); clicks then
+ * arrive as SPOOL_MSG_MOUSE. Off by default because while it is on the
+ * terminal can't select text with the mouse (most let you hold Shift). The
+ * last mode asked for wins, and it is always turned off on exit. */
+spool_cmd spool_mouse(spool_mouse_mode mode);
+
 /* Runs several commands at the same time: spool_batch(2, cmd_a, cmd_b).
  * Their messages arrive in whatever order they finish. */
 spool_cmd spool_batch(int count, ...);
@@ -666,6 +672,8 @@ void spool_headless_resize(spool_headless *h, int w, int hgt);
 void spool_headless_advance(spool_headless *h, uint64_t ms);
 const spool_frame *spool_headless_frame(const spool_headless *h);
 int spool_headless_quit_requested(const spool_headless *h);
+/* The mouse mode the program asked for with spool_mouse. */
+spool_mouse_mode spool_headless_mouse(const spool_headless *h);
 void spool_headless_free(spool_headless *h);
 
 #ifdef __cplusplus
@@ -2608,7 +2616,8 @@ enum {
     SPOOL__CMD_FN,
     SPOOL__CMD_TICK,
     SPOOL__CMD_BATCH,
-    SPOOL__CMD_SEQUENCE
+    SPOOL__CMD_SEQUENCE,
+    SPOOL__CMD_MOUSE   /* mode in tick_kind */
 };
 
 spool_cmd spool_quit(void) {
@@ -2652,6 +2661,14 @@ static spool_cmd spool__group(int kind, int count, va_list ap) {
     if (!c.batch) return c;
     c.kind = kind;
     c.batch_len = count;
+    return c;
+}
+
+spool_cmd spool_mouse(spool_mouse_mode mode) {
+    spool_cmd c = SPOOL_NONE;
+    int m = (int)mode;
+    c.kind = SPOOL__CMD_MOUSE;
+    c.tick_kind = m < SPOOL_MOUSE_OFF ? SPOOL_MOUSE_OFF : (m > SPOOL_MOUSE_ALL ? SPOOL_MOUSE_ALL : m);
     return c;
 }
 
@@ -2927,6 +2944,7 @@ static void spool__pool_run(spool__pool *p, spool_cmd *c) {
         spool__pool_post(p, &r);
         break;
     case SPOOL__CMD_TICK:
+    case SPOOL__CMD_MOUSE:
         r.is_cmd = 1;
         r.cmd = *c;
         spool__pool_post(p, &r);
@@ -3104,6 +3122,8 @@ typedef struct {
     int (*submit)(void *ctx, spool_cmd *c);
     void *submit_ctx;
     int in_sequence;           /* running a sequence here: keep its children here too */
+    int mouse_mode;            /* what spool_mouse asked for */
+    int mouse_dirty;           /* changed: the terminal must be told */
 } spool__engine;
 
 /* Frees what an undelivered message owns (the ownership rule). */
@@ -3182,6 +3202,12 @@ static void spool__engine_run_cmd(spool__engine *e, spool_cmd *c) {
     }
     case SPOOL__CMD_TICK:
         spool__engine_add_timer(e, e->now + c->ms, c->tick_kind);
+        break;
+    case SPOOL__CMD_MOUSE:
+        if (e->mouse_mode != c->tick_kind) {
+            e->mouse_mode = c->tick_kind;
+            e->mouse_dirty = 1;
+        }
         break;
     case SPOOL__CMD_SEQUENCE:
         /* Refused by the hook (or no hook): run it all here, in order. */
@@ -3362,6 +3388,10 @@ const spool_frame *spool_headless_frame(const spool_headless *h) {
     return &h->frame;
 }
 
+spool_mouse_mode spool_headless_mouse(const spool_headless *h) {
+    return (spool_mouse_mode)h->engine.mouse_mode;
+}
+
 int spool_headless_quit_requested(const spool_headless *h) {
     return h->engine.quit;
 }
@@ -3375,6 +3405,16 @@ void spool_headless_free(spool_headless *h) {
 /* ======================================================================== */
 /*  Terminal backend: POSIX (Linux, macOS, BSD)                             */
 /* ======================================================================== */
+/* Mouse reporting: ?1000 clicks, ?1002 drag, ?1003 all motion, ?1006 the
+ * SGR format (no 223-column limit). Every mode first turns the others off. */
+#define SPOOL__MOUSE_OFF_SEQ "\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l"
+static const char *const spool__mouse_seqs[4] = {
+    SPOOL__MOUSE_OFF_SEQ,
+    SPOOL__MOUSE_OFF_SEQ "\x1b[?1000h\x1b[?1006h",
+    SPOOL__MOUSE_OFF_SEQ "\x1b[?1002h\x1b[?1006h",
+    SPOOL__MOUSE_OFF_SEQ "\x1b[?1003h\x1b[?1006h",
+};
+
 #ifndef _WIN32
 #include <errno.h>
 #include <fcntl.h>
@@ -3393,13 +3433,14 @@ void spool_headless_free(spool_headless *h) {
 #define SPOOL__ENTER_SEQ "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H"
 /* ESC[?2026l first: if we are interrupted in the middle of a frame, the
  * terminal must not stay frozen in "synchronized output" mode. */
-#define SPOOL__LEAVE_SEQ "\x1b[?2026l\x1b[0m\x1b[?25h\x1b[?1049l"
+#define SPOOL__LEAVE_SEQ "\x1b[?2026l" SPOOL__MOUSE_OFF_SEQ "\x1b[0m\x1b[?25h\x1b[?1049l"
 
 typedef struct spool__term {
     int in_fd, out_fd;
     struct termios saved;  /* settings to restore on exit */
     int active;
     int wake[2];           /* self-pipe: signal handlers write, poll wakes up */
+    volatile sig_atomic_t mouse_mode; /* re-enabled after a suspend */
 } spool__term;
 
 /* Signal handlers can't receive arguments, so the active terminal is a
@@ -3450,9 +3491,18 @@ static void spool__make_raw(struct termios *t) {
 /* The part of entering/leaving that is safe inside a signal handler. */
 static void spool__tty_raw_on(spool__term *t) {
     struct termios raw = t->saved;
+    int mouse = (int)t->mouse_mode;
     spool__make_raw(&raw);
     tcsetattr(t->in_fd, TCSANOW, &raw);
     spool__write_all(t->out_fd, SPOOL__ENTER_SEQ, sizeof SPOOL__ENTER_SEQ - 1);
+    if (mouse > 0 && mouse < 4)
+        spool__write_all(t->out_fd, spool__mouse_seqs[mouse], strlen(spool__mouse_seqs[mouse]));
+}
+
+SPOOL__FN void spool__term_set_mouse(spool__term *t, int mode) {
+    if (mode < 0 || mode > 3) mode = 0;
+    t->mouse_mode = mode;
+    spool__write_all(t->out_fd, spool__mouse_seqs[mode], strlen(spool__mouse_seqs[mode]));
 }
 
 static void spool__tty_restore(spool__term *t) {
@@ -3722,7 +3772,7 @@ SPOOL__FN size_t spool__utf16_to_utf8(uint16_t unit, uint16_t *pending_high, cha
 #define SPOOL__ENTER_SEQ "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H"
 /* ESC[?2026l first: if we are interrupted in the middle of a frame, the
  * terminal must not stay frozen in "synchronized output" mode. */
-#define SPOOL__LEAVE_SEQ "\x1b[?2026l\x1b[0m\x1b[?25h\x1b[?1049l"
+#define SPOOL__LEAVE_SEQ "\x1b[?2026l" SPOOL__MOUSE_OFF_SEQ "\x1b[0m\x1b[?25h\x1b[?1049l"
 
 /* Since Windows 10 the console understands the same escape sequences as
  * Unix terminals (ENABLE_VIRTUAL_TERMINAL_PROCESSING), and with
@@ -3737,6 +3787,9 @@ typedef struct spool__term {
     int active;
     uint16_t pending_high;
     HANDLE wake;           /* set by worker threads to wake the loop */
+    DWORD in_mode;         /* our input mode, without the mouse bits */
+    int mouse_mode;        /* SPOOL_MOUSE_* */
+    unsigned mouse_held;   /* buttons down, to tell presses from releases */
 } spool__term;
 
 static spool__term *volatile spool__active_term = NULL;
@@ -3802,6 +3855,7 @@ SPOOL__FN int spool__term_enter(spool__term *t, int in_fd, int out_fd) {
     /* No line buffering, no echo, no Ctrl+C processing (it arrives as a
      * key, like in raw mode on Unix). */
     in_mode = ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT;
+    t->in_mode = in_mode;
     if (!SetConsoleMode(t->in, in_mode)) {
         SetConsoleMode(t->out, t->old_out_mode);
         return SPOOL_ERR_NOT_TTY;
@@ -3875,9 +3929,42 @@ SPOOL__FN int spool__term_read(spool__term *t, char *buf, size_t cap, int timeou
             uint16_t unit = (uint16_t)recs[i].Event.KeyEvent.uChar.UnicodeChar;
             if (unit != 0)
                 len += spool__utf16_to_utf8(unit, &t->pending_high, buf + len);
+        } else if (recs[i].EventType == MOUSE_EVENT) {
+            /* Same bytes a terminal would send, so the parser handles it.
+             * Positions count from the buffer's top, not the window's. */
+            const MOUSE_EVENT_RECORD *me = &recs[i].Event.MouseEvent;
+            CONSOLE_SCREEN_BUFFER_INFO info;
+            char seq[32];
+            size_t n;
+            int left = 0, top = 0;
+            if (GetConsoleScreenBufferInfo(t->out, &info)) {
+                left = info.srWindow.Left;
+                top = info.srWindow.Top;
+            }
+            n = spool__win_mouse_sgr(me->dwMousePosition.X - left, me->dwMousePosition.Y - top,
+                                     me->dwButtonState, me->dwEventFlags, me->dwControlKeyState,
+                                     &t->mouse_held, t->mouse_mode, seq);
+            if (n > 0 && len + n <= cap) { /* no room: drop this one event */
+                memcpy(buf + len, seq, n);
+                len += n;
+            }
         }
     }
     return (int)len;
+}
+
+/* Windows Terminal reports the mouse as escape sequences once asked to;
+ * the classic console sends MOUSE_EVENT records, which need
+ * ENABLE_MOUSE_INPUT and Quick Edit off (it would grab the clicks). */
+SPOOL__FN void spool__term_set_mouse(spool__term *t, int mode) {
+    DWORD in_mode = t->in_mode;
+    if (mode < 0 || mode > 3) mode = 0;
+    t->mouse_mode = mode;
+    t->mouse_held = 0;
+    if (mode != SPOOL_MOUSE_OFF) in_mode |= ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS;
+    else in_mode |= ENABLE_EXTENDED_FLAGS | (t->old_in_mode & ENABLE_QUICK_EDIT_MODE);
+    SetConsoleMode(t->in, in_mode);
+    spool__win_write(t->out, spool__mouse_seqs[mode], strlen(spool__mouse_seqs[mode]));
 }
 
 SPOOL__FN int spool__term_write(spool__term *t, const char *data, size_t len) {
@@ -4021,6 +4108,10 @@ int spool_run(const spool_program *p) {
 #endif
         spool__engine_step(&engine, now);
         if (engine.quit) break;
+        if (engine.mouse_dirty) {
+            spool__term_set_mouse(&term, engine.mouse_mode);
+            engine.mouse_dirty = 0;
+        }
 
         if (engine.dirty && (last_render == 0 || now - last_render >= SPOOL__FRAME_MS)) {
             spool__engine_draw(&engine);

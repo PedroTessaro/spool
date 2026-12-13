@@ -226,11 +226,77 @@ TEST(test_quit_restores_then_waits) {
     close(master_fd);
 }
 
+/* ---- mouse ------------------------------------------------------------------ */
+
+typedef struct {
+    int x, y, clicks;
+} Clicky;
+
+static spool_cmd clicky_update(void *model, spool_msg msg) {
+    Clicky *m = (Clicky *)model;
+    if (msg.type == SPOOL_MSG_INIT) return spool_mouse(SPOOL_MOUSE_CLICKS);
+    if (msg.type == SPOOL_MSG_MOUSE && msg.mouse.action == SPOOL_MOUSE_PRESS) {
+        m->x = msg.mouse.x;
+        m->y = msg.mouse.y;
+        m->clicks++;
+    }
+    if (msg.type == SPOOL_MSG_KEY && msg.key.code == 'q') return spool_quit();
+    return SPOOL_NONE;
+}
+
+static void clicky_view(const void *model, spool_frame *f) {
+    const Clicky *m = (const Clicky *)model;
+    spool_print(f, 0, 0, "mouse test");
+    if (m->clicks) spool_printf(f, 0, 1, "clicked %d,%d", m->x, m->y);
+}
+
+TEST(test_mouse_end_to_end) {
+    int slave_fd, status = 0;
+    pid_t pid;
+    struct winsize ws;
+    memset(&ws, 0, sizeof ws);
+    ws.ws_col = 40;
+    ws.ws_row = 10;
+    if (openpty(&master_fd, &slave_fd, NULL, NULL, &ws) != 0) {
+        CHECK(!"openpty failed");
+        return;
+    }
+    pid = fork();
+    if (pid == 0) {
+        Clicky m;
+        spool_program p;
+        memset(&m, 0, sizeof m);
+        p.model = &m;
+        p.update = clicky_update;
+        p.view = clicky_view;
+        close(master_fd);
+        dup2(slave_fd, 0);
+        dup2(slave_fd, 1);
+        _exit(spool_run(&p));
+    }
+    close(slave_fd);
+    screen_len = 0;
+    screen[0] = '\0';
+    CHECK(wait_for("mouse test"));
+    CHECK(wait_for("\x1b[?1000h"));
+    CHECK(wait_for("\x1b[?1006h"));
+    CHECK_EQ_INT(write(master_fd, "\x1b[<0;4;3M", 9), 9);
+    CHECK(wait_for("clicked")); /* the diff skips the unchanged space */
+    CHECK(wait_for("3,2"));
+    CHECK_EQ_INT(write(master_fd, "q", 1), 1);
+    CHECK(wait_for("\x1b[?1000l"));
+    CHECK(wait_for("\x1b[?1049l"));
+    waitpid(pid, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == SPOOL_OK);
+    close(master_fd);
+}
+
 int main(void) {
     RUN(test_run_counter);
     RUN(test_run_not_tty);
     RUN(test_slow_command_does_not_block);
     RUN(test_quit_cancels_command);
     RUN(test_quit_restores_then_waits);
+    RUN(test_mouse_end_to_end);
     return TEST_EXIT();
 }
