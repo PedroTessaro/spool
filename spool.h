@@ -504,6 +504,11 @@ int spool_input_update(spool_input *in, spool_msg msg);
  * video. */
 void spool_input_view(const spool_input *in, spool_frame *f, spool_rect r, spool_style s);
 
+/* A left click inside r (the rect you pass to spool_input_view) moves the
+ * cursor there. Returns 1 if the click landed on the field, so you can give
+ * it focus; focused itself is left alone. */
+int spool_input_mouse(spool_input *in, spool_rect r, spool_msg msg);
+
 /* A vertical list of strings you own (the list never copies them).
  * Keys: Up/Down, PageUp/PageDown, Home/End. The list scrolls to keep the
  * selected item visible. */
@@ -532,6 +537,11 @@ int spool_list_update(spool_list *l, spool_msg msg);
 void spool_list_view(const spool_list *l, spool_frame *f, spool_rect r,
                      spool_style normal, spool_style selected);
 
+/* Mouse, given the rect you pass to spool_list_view: a left click selects
+ * the item under it, the wheel moves the selection. Returns 1 if the event
+ * was for the list (even if the selection didn't change). */
+int spool_list_mouse(spool_list *l, spool_rect r, spool_msg msg);
+
 /* A scrollable view of a long text you own, wrapped to the view's width.
  * Keys: Up/Down, PageUp/PageDown, Home/End. */
 typedef struct {
@@ -554,6 +564,10 @@ void spool_viewport_set_size(spool_viewport *v, int width, int height);
 int spool_viewport_update(spool_viewport *v, spool_msg msg);
 
 void spool_viewport_view(const spool_viewport *v, spool_frame *f, spool_rect r, spool_style s);
+
+/* The wheel over r (the rect you pass to spool_viewport_view) scrolls three
+ * lines. Returns 1 if it was a wheel event over the viewport. */
+int spool_viewport_mouse(spool_viewport *v, spool_rect r, spool_msg msg);
 
 /* How far down it is scrolled: 0.0 at the top, 1.0 at the end (also 1.0
  * when everything fits). */
@@ -1879,12 +1893,65 @@ int spool_input_update(spool_input *in, spool_msg msg) {
     }
 }
 
+/* Display width of the cluster at i (the mask's width when masked). */
+static int spool__input_cell_w(const spool_input *in, size_t len, size_t i, int mask_w) {
+    return in->mask ? mask_w : spool__cluster_width(in->buf, len, i);
+}
+
+/* The text column shown at the left edge of a w-wide field: just enough
+ * scrolling that the cursor ends on the last visible column, and never in
+ * the middle of a wide character. */
+static int spool__input_base(const spool_input *in, size_t len, size_t cursor, int w, int mask_w) {
+    size_t i;
+    int cursor_col = 0, cursor_w = 1, start, col = 0;
+    for (i = 0; i < cursor; i = spool__cluster_end(in->buf, len, i))
+        cursor_col += spool__input_cell_w(in, len, i, mask_w);
+    if (cursor < len) cursor_w = spool__input_cell_w(in, len, cursor, mask_w);
+    if (cursor_w < 1) cursor_w = 1;
+    /* The whole cursor cell must fit: a wide character under the cursor
+     * needs both of its columns on screen. */
+    start = cursor_col + cursor_w - w;
+    if (start < 0) start = 0;
+    for (i = 0; i < len; i = spool__cluster_end(in->buf, len, i)) {
+        if (col >= start) return col;
+        col += spool__input_cell_w(in, len, i, mask_w);
+    }
+    return col;
+}
+
+static int spool__input_mask_w(const spool_input *in) {
+    int w = in->mask ? spool_char_width(in->mask) : 1;
+    return w < 1 ? 1 : w;
+}
+
+int spool_input_mouse(spool_input *in, spool_rect r, spool_msg msg) {
+    size_t len, cursor, i;
+    int mask_w, col, target;
+    if (msg.type != SPOOL_MSG_MOUSE || msg.mouse.button != SPOOL_MOUSE_LEFT ||
+        msg.mouse.action != SPOOL_MOUSE_PRESS)
+        return 0;
+    r.h = r.h > 0 ? 1 : 0; /* the field is one row */
+    if (!spool_rect_contains(r, msg.mouse.x, msg.mouse.y)) return 0;
+    spool__input_sane(in, &len, &cursor);
+    in->len = len;
+    mask_w = spool__input_mask_w(in);
+    col = 0;
+    target = spool__input_base(in, len, cursor, r.w, mask_w) + (msg.mouse.x - r.x);
+    for (i = 0; i < len; i = spool__cluster_end(in->buf, len, i)) {
+        int w = spool__input_cell_w(in, len, i, mask_w);
+        if (target < col + (w > 0 ? w : 1)) break;
+        col += w;
+    }
+    in->cursor = i;
+    return 1;
+}
+
 void spool_input_view(const spool_input *in, spool_frame *f, spool_rect r, spool_style s) {
     spool_style cur = s;
     char mask[4];
     size_t mask_n = 0, i;
     size_t len, cursor;
-    int mask_w = 1, cursor_col = 0, cursor_w = 1, start, col, base = -1;
+    int mask_w, col, base;
     cur.attrs ^= SPOOL_REVERSE;
     if (r.w <= 0 || r.h <= 0) return;
     r.h = 1;
@@ -1904,29 +1971,15 @@ void spool_input_view(const spool_input *in, spool_frame *f, spool_rect r, spool
         return;
     }
 
-    if (in->mask) {
-        mask_n = spool_utf8_encode(in->mask, mask);
-        mask_w = spool_char_width(in->mask);
-        if (mask_w < 1) mask_w = 1;
-    }
-
-    /* Column of the cursor, then the first column to show: just enough
-     * scrolling that the cursor ends on the last visible column. */
-    for (i = 0; i < cursor; i = spool__cluster_end(in->buf, len, i))
-        cursor_col += in->mask ? mask_w : spool__cluster_width(in->buf, len, i);
-    if (cursor < len) cursor_w = in->mask ? mask_w : spool__cluster_width(in->buf, len, cursor);
-    if (cursor_w < 1) cursor_w = 1;
-    /* The whole cursor cell must fit: a wide character under the cursor
-     * needs both of its columns on screen. */
-    start = cursor_col + cursor_w - r.w;
-    if (start < 0) start = 0;
+    mask_w = spool__input_mask_w(in);
+    if (in->mask) mask_n = spool_utf8_encode(in->mask, mask);
+    base = spool__input_base(in, len, cursor, r.w, mask_w);
 
     col = 0;
     for (i = 0; i < len;) {
         size_t next = spool__cluster_end(in->buf, len, i);
-        int w = in->mask ? mask_w : spool__cluster_width(in->buf, len, i);
-        if (base < 0 && col >= start) base = col; /* never start mid wide char */
-        if (base >= 0) {
+        int w = spool__input_cell_w(in, len, i, mask_w);
+        if (col >= base) {
             int x = col - base;
             spool_style st = (in->focused && i == cursor) ? cur : s;
             if (x >= r.w) break;
@@ -1936,8 +1989,8 @@ void spool_input_view(const spool_input *in, spool_frame *f, spool_rect r, spool
         col += w;
         i = next;
     }
-    if (base < 0) base = col;
-    if (in->focused && cursor == len) spool__print_in(f, r, cursor_col - base, 0, cur, " ", 1);
+    /* Only reached when the cursor is at the end, so col is its column. */
+    if (in->focused && cursor == len && i == len) spool__print_in(f, r, col - base, 0, cur, " ", 1);
 }
 
 /* ======================================================================== */
@@ -2006,6 +2059,31 @@ int spool_list_update(spool_list *l, spool_msg msg) {
     l->selected = (int)to;
     spool__list_fix(l);
     return l->selected != before;
+}
+
+int spool_list_mouse(spool_list *l, spool_rect r, spool_msg msg) {
+    int count = l->items ? l->count : 0, sel = l->selected, offset;
+    if (msg.type != SPOOL_MSG_MOUSE || msg.mouse.action != SPOOL_MOUSE_PRESS || count <= 0 ||
+        !spool_rect_contains(r, msg.mouse.x, msg.mouse.y))
+        return 0;
+    if (sel < 0) sel = 0;
+    if (sel >= count) sel = count - 1;
+    offset = spool__scroll_to(l->offset, sel, r.h, count); /* what the view shows */
+    switch (msg.mouse.button) {
+    case SPOOL_MOUSE_LEFT: {
+        long long i = (long long)offset + ((long long)msg.mouse.y - r.y);
+        if (i >= count) return 0; /* empty row below the last item */
+        sel = (int)i;
+        break;
+    }
+    case SPOOL_MOUSE_WHEEL_UP: if (sel > 0) sel--; break;
+    case SPOOL_MOUSE_WHEEL_DOWN: if (sel < count - 1) sel++; break;
+    default: return 0;
+    }
+    /* Scroll against the rect on screen, so the clicked row stays put. */
+    l->selected = sel;
+    l->offset = spool__scroll_to(offset, sel, r.h, count);
+    return 1;
 }
 
 void spool_list_view(const spool_list *l, spool_frame *f, spool_rect r,
@@ -2082,6 +2160,19 @@ int spool_viewport_update(spool_viewport *v, spool_msg msg) {
     v->offset = spool__clamp_int(to);
     spool__viewport_fix(v);
     return v->offset != before;
+}
+
+int spool_viewport_mouse(spool_viewport *v, spool_rect r, spool_msg msg) {
+    long long to;
+    int max;
+    if (msg.type != SPOOL_MSG_MOUSE || msg.mouse.action != SPOOL_MOUSE_PRESS ||
+        (msg.mouse.button != SPOOL_MOUSE_WHEEL_UP && msg.mouse.button != SPOOL_MOUSE_WHEEL_DOWN) ||
+        !spool_rect_contains(r, msg.mouse.x, msg.mouse.y))
+        return 0;
+    max = spool__viewport_max(v->text, r.w, r.h);
+    to = (long long)v->offset + (msg.mouse.button == SPOOL_MOUSE_WHEEL_UP ? -3 : 3);
+    v->offset = (int)(to < 0 ? 0 : (to > max ? max : to));
+    return 1;
 }
 
 void spool_viewport_view(const spool_viewport *v, spool_frame *f, spool_rect r, spool_style s) {

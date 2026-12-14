@@ -122,6 +122,34 @@ TEST(test_zero_size) {
     CHECK(spool_viewport_percent(&v) == 1.0);
 }
 
+static spool_msg wheel(int x, int y, int down) {
+    return spool_mouse_msg(x, y, down ? SPOOL_MOUSE_WHEEL_DOWN : SPOOL_MOUSE_WHEEL_UP,
+                           SPOOL_MOUSE_PRESS, 0);
+}
+
+TEST(test_mouse_wheel_scrolls) {
+    spool_viewport v = spool_viewport_make("1\n2\n3\n4\n5\n6\n7\n8\n9\n10");
+    spool_rect r = rect(0, 0, 5, 3);
+    spool_viewport_set_size(&v, 5, 3);
+    CHECK_EQ_INT(spool_viewport_mouse(&v, r, wheel(0, 0, 1)), 1);
+    CHECK_EQ_INT(v.offset, 3);
+    spool_viewport_mouse(&v, r, wheel(0, 0, 1));
+    CHECK_EQ_INT(spool_viewport_mouse(&v, r, wheel(4, 2, 1)), 1);
+    CHECK_EQ_INT(v.offset, 7); /* clamped to the end */
+    spool_viewport_mouse(&v, r, wheel(0, 0, 0));
+    CHECK_EQ_INT(v.offset, 4);
+}
+
+TEST(test_mouse_viewport_ignored) {
+    spool_viewport v = spool_viewport_make(five);
+    spool_rect r = rect(0, 0, 5, 2);
+    spool_viewport_set_size(&v, 5, 2);
+    CHECK_EQ_INT(spool_viewport_mouse(&v, r, wheel(5, 0, 1)), 0); /* outside */
+    CHECK_EQ_INT(spool_viewport_mouse(&v, r, spool_mouse_msg(0, 0, SPOOL_MOUSE_LEFT, SPOOL_MOUSE_PRESS, 0)), 0);
+    CHECK_EQ_INT(spool_viewport_mouse(&v, r, spool_key_msg(SPOOL_KEY_DOWN, 0)), 0);
+    CHECK_EQ_INT(v.offset, 0);
+}
+
 int main(void) {
     RUN(test_scroll);
     RUN(test_percent);
@@ -132,5 +160,7 @@ int main(void) {
     RUN(test_resize_clamps);
     RUN(test_zero_size);
     spool__grid_free(&grid);
+    RUN(test_mouse_wheel_scrolls);
+    RUN(test_mouse_viewport_ignored);
     return TEST_EXIT();
 }

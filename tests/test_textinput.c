@@ -267,6 +267,51 @@ TEST(test_view_cursor_on_wide_at_edge) {
     CHECK(reversed(f, 2));
 }
 
+static spool_msg click(int x, int y) {
+    return spool_mouse_msg(x, y, SPOOL_MOUSE_LEFT, SPOOL_MOUSE_PRESS, 0);
+}
+
+TEST(test_mouse_click_moves_cursor) {
+    char b[32];
+    spool_input in = focused(b, sizeof b, "hello");
+    spool_rect r = rect(3, 2, 10, 1);
+    CHECK_EQ_INT(spool_input_mouse(&in, r, click(5, 2)), 1);
+    CHECK_EQ_INT(in.cursor, 2);
+    CHECK_EQ_INT(spool_input_mouse(&in, r, click(12, 2)), 1); /* past the end */
+    CHECK_EQ_INT(in.cursor, 5);
+    CHECK_EQ_INT(in.focused, 1);
+}
+
+TEST(test_mouse_click_scrolled) {
+    char b[32];
+    spool_input in = focused(b, sizeof b, "abcdefghij"); /* cursor at the end */
+    spool_rect r = rect(0, 0, 5, 1);                     /* shows "ghij" + cursor */
+    CHECK_EQ_INT(spool_input_mouse(&in, r, click(0, 0)), 1);
+    CHECK_EQ_INT(in.cursor, 6);
+}
+
+TEST(test_mouse_click_wide) {
+    char b[32];
+    spool_input in = focused(b, sizeof b, "a\xE6\x97\xA5\xE6\x9C\xAC"); /* a + two wide */
+    spool_rect r = rect(0, 0, 10, 1);
+    spool_input_mouse(&in, r, click(2, 0)); /* right half of the first wide char */
+    CHECK_EQ_INT(in.cursor, 1);
+    spool_input_mouse(&in, r, click(3, 0));
+    CHECK_EQ_INT(in.cursor, 4);
+}
+
+TEST(test_mouse_input_ignored) {
+    char b[32], b2[8];
+    spool_input in = focused(b, sizeof b, "hello");
+    spool_input empty = focused(b2, sizeof b2, "");
+    spool_rect r = rect(0, 0, 10, 1);
+    CHECK_EQ_INT(spool_input_mouse(&in, r, click(2, 1)), 0); /* the row below */
+    CHECK_EQ_INT(spool_input_mouse(&in, r, spool_mouse_msg(2, 0, SPOOL_MOUSE_RIGHT, SPOOL_MOUSE_PRESS, 0)), 0);
+    CHECK_EQ_INT(in.cursor, 5);
+    CHECK_EQ_INT(spool_input_mouse(&empty, r, click(4, 0)), 1);
+    CHECK_EQ_INT(empty.cursor, 0);
+}
+
 int main(void) {
     RUN(test_make_keeps_text);
     RUN(test_make_terminates);
@@ -289,5 +334,9 @@ int main(void) {
     RUN(test_fields_set_by_hand);
     RUN(test_view_cursor_on_wide_at_edge);
     spool__grid_free(&grid);
+    RUN(test_mouse_click_moves_cursor);
+    RUN(test_mouse_click_scrolled);
+    RUN(test_mouse_click_wide);
+    RUN(test_mouse_input_ignored);
     return TEST_EXIT();
 }

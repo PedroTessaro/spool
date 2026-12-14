@@ -170,6 +170,63 @@ TEST(test_huge_heights) {
     CHECK_EQ_STR(line(f, 0), "a");
 }
 
+static spool_msg click(int x, int y) {
+    return spool_mouse_msg(x, y, SPOOL_MOUSE_LEFT, SPOOL_MOUSE_PRESS, 0);
+}
+static spool_msg wheel(int x, int y, int down) {
+    return spool_mouse_msg(x, y, down ? SPOOL_MOUSE_WHEEL_DOWN : SPOOL_MOUSE_WHEEL_UP,
+                           SPOOL_MOUSE_PRESS, 0);
+}
+
+TEST(test_mouse_click_selects) {
+    spool_list l = spool_list_make(items, 10);
+    spool_rect r = rect(2, 1, 6, 4);
+    spool_list_set_height(&l, 4);
+    CHECK_EQ_INT(spool_list_mouse(&l, r, click(3, 3)), 1);
+    CHECK_EQ_INT(l.selected, 2);
+    CHECK_EQ_INT(spool_list_mouse(&l, r, click(3, 3)), 1); /* same item: still handled */
+    CHECK_EQ_INT(l.selected, 2);
+}
+
+TEST(test_mouse_click_scrolled_does_not_jump) {
+    spool_list l = spool_list_make(items, 10);
+    spool_rect r = rect(0, 0, 6, 4);
+    spool_frame *f = screen(6, 4);
+    spool_list_set_height(&l, 4);
+    key(&l, SPOOL_KEY_END); /* rows show g..j */
+    spool_list_view(&l, f, r, SPOOL_STYLE_DEFAULT, SPOOL_STYLE_DEFAULT);
+    CHECK_EQ_STR(line(f, 0), "g");
+    CHECK_EQ_INT(spool_list_mouse(&l, r, click(0, 0)), 1);
+    CHECK_EQ_INT(l.selected, 6);
+    f = screen(6, 4);
+    spool_list_view(&l, f, r, SPOOL_STYLE_DEFAULT, SPOOL_STYLE_DEFAULT);
+    CHECK_EQ_STR(line(f, 0), "g"); /* the clicked row stays where it was */
+}
+
+TEST(test_mouse_ignored) {
+    spool_list l = spool_list_make(items, 2);
+    spool_list empty = spool_list_make(NULL, 0);
+    spool_rect r = rect(0, 0, 6, 4);
+    CHECK_EQ_INT(spool_list_mouse(&l, r, click(0, 3)), 0);  /* below the last item */
+    CHECK_EQ_INT(spool_list_mouse(&l, r, click(6, 0)), 0);  /* outside */
+    CHECK_EQ_INT(spool_list_mouse(&l, r, spool_mouse_msg(0, 1, SPOOL_MOUSE_RIGHT, SPOOL_MOUSE_PRESS, 0)), 0);
+    CHECK_EQ_INT(spool_list_mouse(&l, r, spool_mouse_msg(0, 1, SPOOL_MOUSE_LEFT, SPOOL_MOUSE_RELEASE, 0)), 0);
+    CHECK_EQ_INT(spool_list_mouse(&l, r, spool_key_msg('x', 0)), 0);
+    CHECK_EQ_INT(spool_list_mouse(&empty, r, click(0, 0)), 0);
+    CHECK_EQ_INT(l.selected, 0);
+}
+
+TEST(test_mouse_wheel_moves_selection) {
+    spool_list l = spool_list_make(items, 3);
+    spool_rect r = rect(0, 0, 6, 4);
+    CHECK_EQ_INT(spool_list_mouse(&l, r, wheel(1, 1, 1)), 1);
+    CHECK_EQ_INT(l.selected, 1);
+    CHECK_EQ_INT(spool_list_mouse(&l, r, wheel(1, 1, 0)), 1);
+    CHECK_EQ_INT(spool_list_mouse(&l, r, wheel(1, 1, 0)), 1); /* at the top: stays */
+    CHECK_EQ_INT(l.selected, 0);
+    CHECK_EQ_INT(spool_list_mouse(&l, r, wheel(9, 9, 1)), 0); /* outside */
+}
+
 int main(void) {
     RUN(test_make);
     RUN(test_up_down);
@@ -184,5 +241,9 @@ int main(void) {
     RUN(test_keys_ignored_when_empty);
     RUN(test_huge_heights);
     spool__grid_free(&grid);
+    RUN(test_mouse_click_selects);
+    RUN(test_mouse_click_scrolled_does_not_jump);
+    RUN(test_mouse_ignored);
+    RUN(test_mouse_wheel_moves_selection);
     return TEST_EXIT();
 }
