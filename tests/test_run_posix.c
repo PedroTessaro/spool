@@ -4,6 +4,7 @@
 #include "../spool.h"
 #include "test.h"
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -48,6 +49,18 @@ static int wait_for(const char *want) {
         if (strstr(screen, want)) return 1;
     }
     return 0;
+}
+
+/* Reads whatever output is ready (waiting at most 10 ms). */
+static void drain_once(void) {
+    struct pollfd p;
+    p.fd = master_fd;
+    p.events = POLLIN;
+    if (poll(&p, 1, 10) > 0 && screen_len < sizeof screen - 1) {
+        ssize_t n = read(master_fd, screen + screen_len, sizeof screen - 1 - screen_len);
+        if (n > 0) screen_len += (size_t)n;
+        screen[screen_len] = '\0';
+    }
 }
 
 TEST(test_run_counter) {
@@ -291,6 +304,90 @@ TEST(test_mouse_end_to_end) {
     close(master_fd);
 }
 
+/* A burst of mouse reports while update is busy fills the input buffer;
+ * the report cut at its end must not come out as typed keys. */
+typedef struct {
+    int keys, mice, slept;
+} Flood;
+
+static spool_cmd flood_update(void *model, spool_msg msg) {
+    Flood *m = (Flood *)model;
+    if (msg.type == SPOOL_MSG_INIT) return spool_mouse(SPOOL_MOUSE_ALL);
+    if (msg.type == SPOOL_MSG_MOUSE) {
+        m->mice++;
+        if (!m->slept) {
+            m->slept = 1;
+            spool__sleep_ms(400); /* busy: the reports pile up */
+        }
+    }
+    if (msg.type == SPOOL_MSG_KEY) {
+        if (msg.key.code == 'q') return spool_quit();
+        m->keys++;
+    }
+    return SPOOL_NONE;
+}
+
+static void flood_view(const void *model, spool_frame *f) {
+    (void)model;
+    spool_print(f, 0, 0, "flood");
+}
+
+TEST(test_mouse_flood_never_leaks_keys) {
+    int slave_fd, status = 0, i;
+    pid_t pid;
+    struct winsize ws;
+    char batch[8192];
+    size_t n = 0;
+    memset(&ws, 0, sizeof ws);
+    ws.ws_col = 250;
+    ws.ws_row = 50;
+    if (openpty(&master_fd, &slave_fd, NULL, NULL, &ws) != 0) {
+        CHECK(!"openpty failed");
+        return;
+    }
+    pid = fork();
+    if (pid == 0) {
+        Flood m;
+        spool_program p;
+        memset(&m, 0, sizeof m);
+        p.model = &m;
+        p.update = flood_update;
+        p.view = flood_view;
+        close(master_fd);
+        dup2(slave_fd, 0);
+        dup2(slave_fd, 1);
+        spool_run(&p);
+        _exit(m.keys == 0 && m.mice == 300 ? 0 : 10 + (m.keys > 50 ? 50 : m.keys));
+    }
+    close(slave_fd);
+    screen_len = 0;
+    screen[0] = '\0';
+    CHECK(wait_for("flood"));
+    CHECK(wait_for("\x1b[?1003h"));
+    for (i = 0; i < 300; i++)
+        n += (size_t)snprintf(batch + n, sizeof batch - n, "\x1b[<35;%d;%dM", 1 + (i * 58) % 240, 1 + i % 40);
+    {   /* A pty takes only so much at once: write in pieces, reading the
+         * program's output meanwhile so neither side blocks. */
+        size_t off = 0;
+        int tries = 0;
+        fcntl(master_fd, F_SETFL, fcntl(master_fd, F_GETFL) | O_NONBLOCK);
+        while (off < n && tries++ < 1000) {
+            ssize_t w = write(master_fd, batch + off, n - off);
+            if (w > 0) off += (size_t)w;
+            else drain_once();
+        }
+        fcntl(master_fd, F_SETFL, fcntl(master_fd, F_GETFL) & ~O_NONBLOCK);
+        CHECK_EQ_INT((int)off, (int)n);
+    }
+    spool__sleep_ms(800);
+    CHECK_EQ_INT(write(master_fd, "q", 1), 1);
+    CHECK(wait_for("\x1b[?1049l"));
+    waitpid(pid, &status, 0);
+    CHECK(WIFEXITED(status));
+    if (WIFEXITED(status)) CHECK_EQ_INT(WEXITSTATUS(status), 0);
+    close(master_fd);
+}
+
 int main(void) {
     RUN(test_run_counter);
     RUN(test_run_not_tty);
@@ -298,5 +395,6 @@ int main(void) {
     RUN(test_quit_cancels_command);
     RUN(test_quit_restores_then_waits);
     RUN(test_mouse_end_to_end);
+    RUN(test_mouse_flood_never_leaks_keys);
     return TEST_EXIT();
 }

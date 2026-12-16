@@ -66,6 +66,20 @@ TEST(test_sgr_malformed) {
     CHECK_EQ_INT(n, 15);
 }
 
+/* Extra buttons (back/forward) arrive as codes 128+: not ours to report,
+ * and certainly not a left or middle click. */
+TEST(test_extra_buttons_ignored) {
+    size_t n;
+    spool_msg m = parse("\x1b[<128;10;5M", &n);
+    CHECK_EQ_INT(m.type, SPOOL_MSG_NONE);
+    CHECK_EQ_INT(n, 12);
+    m = parse("\x1b[<129;10;5M", &n);
+    CHECK_EQ_INT(m.type, SPOOL_MSG_NONE);
+    m = parse("\x1b[M\xa0!!", &n);
+    CHECK_EQ_INT(m.type, SPOOL_MSG_NONE);
+    CHECK_EQ_INT(n, 6);
+}
+
 TEST(test_x10) {
     CHECK_MOUSE("\x1b[M !!", 0, 0, SPOOL_MOUSE_LEFT, SPOOL_MOUSE_PRESS, 0);
     CHECK_MOUSE("\x1b[M#*%", 9, 4, SPOOL_MOUSE_NONE, SPOOL_MOUSE_RELEASE, 0);
@@ -160,6 +174,7 @@ int main(void) {
     RUN(test_sgr_split_waits);
     RUN(test_sgr_malformed);
     RUN(test_x10);
+    RUN(test_extra_buttons_ignored);
     RUN(test_mouse_msg_constructor);
     RUN(test_rect_contains);
     RUN(test_win_press_release);

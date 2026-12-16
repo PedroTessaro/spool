@@ -2417,6 +2417,7 @@ static int spool__mouse_from_xterm(int cb, long x, long y, int release, spool_ms
     spool_mouse_button button;
     spool_mouse_action action;
     unsigned mods = 0;
+    if (cb & 128) return 0; /* extra buttons (back/forward): not reported */
     if (cb & 4) mods |= SPOOL_MOD_SHIFT;
     if (cb & 8) mods |= SPOOL_MOD_ALT;
     if (cb & 16) mods |= SPOOL_MOD_CTRL;
@@ -2458,7 +2459,7 @@ static size_t spool__parse_sgr_mouse(const unsigned char *b, size_t len, int fin
     out->type = SPOOL_MSG_NONE;
     if (b[i] != 'M' && b[i] != 'm') return b[i] >= 0x40 && b[i] <= 0x7E ? i + 1 : i;
     if (bad || n != 3) return i + 1;
-    if (!spool__mouse_from_xterm((int)(params[0] & 0x7F), params[1], params[2], b[i] == 'm', out))
+    if (!spool__mouse_from_xterm((int)params[0], params[1], params[2], b[i] == 'm', out))
         out->type = SPOOL_MSG_NONE;
     return i + 1;
 }
@@ -2471,7 +2472,7 @@ static size_t spool__parse_x10_mouse(const unsigned char *b, size_t len, int fin
         out->type = SPOOL_MSG_NONE;
         return len;
     }
-    if (!spool__mouse_from_xterm((b[3] - 32) & 0x7F, (long)b[4] - 32, (long)b[5] - 32, 0, out))
+    if (!spool__mouse_from_xterm((b[3] - 32) & 0xFF, (long)b[4] - 32, (long)b[5] - 32, 0, out))
         out->type = SPOOL_MSG_NONE;
     return 6;
 }
@@ -4247,12 +4248,16 @@ int spool_run(const spool_program *p) {
         if (n > 0 && input_len == 0) pending_since = spool__now_ms();
         input_len += (size_t)n;
 
-        /* Bytes that still look incomplete are flushed as-is once they have
-         * waited long enough (a lone ESC is the Escape key) or the buffer
-         * is full. */
-        final = input_len == sizeof input ||
-                (input_len > 0 && spool__now_ms() - pending_since >= SPOOL__ESC_TIMEOUT_MS);
+        /* Bytes that still look incomplete are given up on (a lone ESC is
+         * the Escape key) only after a wait in which nothing more arrived:
+         * if this read brought bytes, the rest may be right behind them,
+         * however long update kept us busy. */
+        final = n == 0 && input_len > 0 && spool__now_ms() - pending_since >= SPOOL__ESC_TIMEOUT_MS;
         input_len = spool__feed_input(&engine, input, input_len, final);
+        /* Still full: the leftover can't be a sequence waiting for more
+         * bytes. Only then force it out, so a long burst (mouse motion)
+         * never cuts a report in half and types its tail as keys. */
+        if (input_len == sizeof input) input_len = spool__feed_input(&engine, input, input_len, 1);
         if (input_len > 0 && n > 0) pending_since = spool__now_ms();
     }
 
