@@ -47,6 +47,7 @@ On macOS and Windows `-pthread` is optional. On Linux it is needed because comma
 - Commands run on a small pool of worker threads, so slow work never freezes the screen.
 - Layout by cutting rectangles, boxes with borders and titles, and word-wrapped text with alignment.
 - Components: text input, list, scrollable viewport, spinner and progress bar.
+- Optional mouse support (clicks, wheel, drag), with the same messages on every platform.
 - UTF-8 throughout, including wide characters (CJK, emoji) and combining marks.
 - 16, 256 or 24-bit color, detected from the environment and downgraded when needed. `NO_COLOR` is respected.
 - The terminal is restored on normal exit, on `SIGTERM`/`SIGINT`, on crashes (best effort), after suspend/resume, and when a Windows console is closed.
@@ -66,6 +67,7 @@ Everything reaches `update` as a `spool_msg`. Check `msg.type` and read the matc
 | `SPOOL_MSG_KEY` | `msg.key.code`, `msg.key.mods` | a key press |
 | `SPOOL_MSG_TICK` | `msg.tick.kind`, `msg.tick.time_ms` | a timer fired |
 | `SPOOL_MSG_USER` | `msg.user` | your own messages |
+| `SPOOL_MSG_MOUSE` | `msg.mouse` | a click, wheel or motion, once `spool_mouse` turned it on |
 
 Ordinary keys arrive as their Unicode code point (`'q'`, `0xE9`). Special keys use constants (`SPOOL_KEY_UP`, `SPOOL_KEY_ENTER`, `SPOOL_KEY_F1`, ...). Modifiers come in `msg.key.mods` (`SPOOL_MOD_CTRL`, `SPOOL_MOD_ALT`, `SPOOL_MOD_SHIFT`). Ctrl+C is a key like any other (`'c'` + `SPOOL_MOD_CTRL`), so your program decides what it does.
 
@@ -184,6 +186,28 @@ static void view(const Model *m, spool_frame *f) {
 
 None of them allocate. The input edits a buffer you pass in (`spool_input_make(m->name, sizeof m->name)`) and only takes keys while `focused` is set; the list and viewport point at strings you own. `spool_progress(f, r, 0.42, filled, empty, SPOOL_PROGRESS_PERCENT)` is a plain drawing call with no state. `examples/form.c` uses all of them together.
 
+### Mouse
+
+The mouse is off until you ask for it, because while a program reports clicks the terminal can't select text (most terminals let you hold Shift to select anyway). Turn it on with a command, usually from `SPOOL_MSG_INIT`:
+
+```c
+case SPOOL_MSG_INIT:
+    return spool_mouse(SPOOL_MOUSE_CLICKS); /* or SPOOL_MOUSE_DRAG, SPOOL_MOUSE_ALL, SPOOL_MOUSE_OFF */
+```
+
+Mouse messages carry the cell (`msg.mouse.x`, `msg.mouse.y`, from 0 like everything else), the button (`SPOOL_MOUSE_LEFT`, `SPOOL_MOUSE_RIGHT`, `SPOOL_MOUSE_MIDDLE`, `SPOOL_MOUSE_WHEEL_UP`, `SPOOL_MOUSE_WHEEL_DOWN`), the action (`SPOOL_MOUSE_PRESS`, `SPOOL_MOUSE_RELEASE`, `SPOOL_MOUSE_MOTION`) and the modifiers. `spool_rect_contains(r, x, y)` tells you whether a click landed in an area.
+
+The input, list and viewport each have a mouse helper. Since a component doesn't remember where it was drawn, pass the same rect you give its view function. The helper returns 1 when the event was meant for it, which is a good moment to move the focus:
+
+```c
+if (msg.type == SPOOL_MSG_MOUSE) {
+    if (spool_input_mouse(&m->name_in, name_rect, msg)) m->name_in.focused = 1;
+    spool_list_mouse(&m->files, files_rect, msg);  /* click selects, wheel moves */
+}
+```
+
+Mouse reporting is always switched off when the program exits, crashes or is suspended, and switched back on when it resumes.
+
 ## Testing your program
 
 ```c
@@ -224,7 +248,7 @@ On GCC and Clang the tests are built with AddressSanitizer and UndefinedBehavior
 2. ~~Layout: cutting and splitting areas, borders, padding, wrapped and aligned text~~ (0.2)
 3. ~~Components: text input, list, spinner, progress bar, scrollable viewport~~ (0.3)
 4. ~~Asynchronous commands on background threads (same API)~~ (0.4)
-5. Mouse support
+5. ~~Mouse support~~ (0.5)
 
 ## License
 

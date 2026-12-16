@@ -33,8 +33,8 @@
 #include <stdint.h>
 
 #define SPOOL_VERSION_MAJOR 0
-#define SPOOL_VERSION_MINOR 4
-#define SPOOL_VERSION_PATCH 1
+#define SPOOL_VERSION_MINOR 5
+#define SPOOL_VERSION_PATCH 0
 
 #ifdef __cplusplus
 extern "C" {

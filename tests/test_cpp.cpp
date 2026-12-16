@@ -5,9 +5,11 @@ struct Model { int count; };
 static spool_msg job(void *) { return spool_user_int(1, spool_cancelled()); }
 static spool_cmd update(Model *m, spool_msg msg) {
     if (msg.type == SPOOL_MSG_KEY && msg.key.code == 'q') return spool_quit();
+    if (msg.type == SPOOL_MSG_MOUSE && spool_rect_contains(spool_rect(), msg.mouse.x, msg.mouse.y)) return SPOOL_NONE;
     if (msg.type == SPOOL_MSG_INIT) {
         m->count++;
-        return spool_sequence(2, spool_cmd_fn(job, NULL, NULL), spool_batch(1, spool_cmd_fn(job, NULL, NULL)));
+        return spool_sequence(3, spool_cmd_fn(job, NULL, NULL), spool_batch(1, spool_cmd_fn(job, NULL, NULL)),
+                              spool_mouse(SPOOL_MOUSE_DRAG));
     }
     return SPOOL_NONE;
 }
@@ -33,6 +35,10 @@ static void view(const Model *m, spool_frame *f) {
     spool_viewport_view(&v, f, bottom, s);
     spool_spinner_view(&sp, f, 0, 1, s);
     spool_progress(f, bottom, 0.5, s, s, SPOOL_PROGRESS_PERCENT);
+    spool_msg click = spool_mouse_msg(0, 0, SPOOL_MOUSE_LEFT, SPOOL_MOUSE_PRESS, 0);
+    spool_input_mouse(&in, bottom, click);
+    spool_list_mouse(&l, bottom, click);
+    spool_viewport_mouse(&v, bottom, click);
 }
 SPOOL_DEFINE(Model, update, view)
 int main() {
@@ -41,7 +47,7 @@ int main() {
     spool_headless *h = spool_headless_new(&p, 10, 2);
     char line[16];
     spool_frame_line(spool_headless_frame(h), 0, line, sizeof line);
-    int ok = line[0] == '1'; /* INIT bumped the count once */
+    int ok = line[0] == '1' && spool_headless_mouse(h) == SPOOL_MOUSE_DRAG;
     spool_headless_free(h);
     return ok ? 0 : 1;
 }

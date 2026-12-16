@@ -3,7 +3,10 @@
  * progress bar.
  *
  *   Tab / Shift+Tab  move focus     Enter  save
- *   Esc / Ctrl+C     quit */
+ *   Esc / Ctrl+C     quit
+ *
+ * The mouse works too: click a field or a plan, scroll the help with the
+ * wheel. */
 #define SPOOL_IMPLEMENTATION
 #include "../spool.h"
 
@@ -19,6 +22,8 @@ static const char *const help_text =
     "Ctrl+U while typing.\n\n"
     "The plan picker is a spool_list and this panel is a spool_viewport. "
     "Neither copies its text; they point at strings owned by the program.\n\n"
+    "With the mouse, click a field to type in it, click a plan to pick it, "
+    "and use the wheel over the plans or over this panel.\n\n"
     "Pressing Enter starts a pretend job. Its progress arrives through "
     "spool_tick, the same way the spinner animates, so the interface never "
     "blocks while it runs.\n\n"
@@ -60,6 +65,10 @@ static Layout layout(int w, int h) {
     return l;
 }
 
+/* The area inside a panel: its border plus one column of padding on each
+ * side. view draws there and update hit-tests clicks against the same rect. */
+static spool_rect inside(spool_rect panel) { return spool_rect_pad(panel, 1, 2, 1, 2); }
+
 /* Gives the focus to component `to`, keeping the text fields in sync. */
 static void focus(Model *m, int to) {
     m->focus = (to + FOCUS_COUNT) % FOCUS_COUNT;
@@ -81,14 +90,27 @@ static spool_cmd start_job(Model *m) {
 
 static spool_cmd update(Model *m, spool_msg msg) {
     switch (msg.type) {
+    case SPOOL_MSG_INIT:
+        return spool_mouse(SPOOL_MOUSE_CLICKS);
+    case SPOOL_MSG_MOUSE: {
+        /* Each helper says whether the event was for it; the first one that
+         * takes it also gets the focus. */
+        Layout l = layout(m->width, m->height);
+        if (spool_input_mouse(&m->name_in, inside(l.name), msg)) focus(m, FOCUS_NAME);
+        else if (spool_input_mouse(&m->password_in, inside(l.password), msg)) focus(m, FOCUS_PASSWORD);
+        else if (spool_list_mouse(&m->plan, inside(l.plan), msg)) focus(m, FOCUS_PLAN);
+        else if (spool_viewport_mouse(&m->help, inside(l.help), msg)) focus(m, FOCUS_HELP);
+        else if (msg.mouse.action == SPOOL_MOUSE_PRESS && spool_rect_contains(l.help, msg.mouse.x, msg.mouse.y))
+            focus(m, FOCUS_HELP);
+        return SPOOL_NONE;
+    }
     case SPOOL_MSG_RESIZE: {
         Layout l;
         m->width = msg.size.width;
         m->height = msg.size.height;
         l = layout(m->width, m->height);
-        /* The boxes take one row/column on each side. */
-        spool_list_set_height(&m->plan, l.plan.h - 2);
-        spool_viewport_set_size(&m->help, l.help.w - 4, l.help.h - 2);
+        spool_list_set_height(&m->plan, inside(l.plan).h);
+        spool_viewport_set_size(&m->help, inside(l.help).w, inside(l.help).h);
         return SPOOL_NONE;
     }
     case SPOOL_MSG_TICK:
@@ -134,26 +156,25 @@ static void view(const Model *m, spool_frame *f) {
     Layout l = layout(m->width, m->height);
     spool_style title = SPOOL_STYLE_DEFAULT, selected = SPOOL_STYLE_DEFAULT;
     spool_style dim = SPOOL_STYLE_DEFAULT, bar = SPOOL_STYLE_DEFAULT, track = SPOOL_STYLE_DEFAULT;
-    spool_rect inner, status = l.status;
+    spool_rect status = l.status;
     char pct[32];
 
     title.attrs = SPOOL_BOLD;
     spool_text(f, l.title, title, SPOOL_ALIGN_CENTER, "Create account");
 
-    spool_input_view(&m->name_in, f, spool_rect_pad(panel(f, l.name, "Name", m->focus == FOCUS_NAME), 0, 1, 0, 1),
-                     SPOOL_STYLE_DEFAULT);
-    spool_input_view(&m->password_in, f,
-                     spool_rect_pad(panel(f, l.password, "Password", m->focus == FOCUS_PASSWORD), 0, 1, 0, 1),
-                     SPOOL_STYLE_DEFAULT);
+    panel(f, l.name, "Name", m->focus == FOCUS_NAME);
+    spool_input_view(&m->name_in, f, inside(l.name), SPOOL_STYLE_DEFAULT);
+    panel(f, l.password, "Password", m->focus == FOCUS_PASSWORD);
+    spool_input_view(&m->password_in, f, inside(l.password), SPOOL_STYLE_DEFAULT);
 
     selected.attrs = SPOOL_REVERSE;
     if (m->focus == FOCUS_PLAN) selected.fg = SPOOL_CYAN;
-    inner = panel(f, l.plan, "Plan", m->focus == FOCUS_PLAN);
-    spool_list_view(&m->plan, f, spool_rect_pad(inner, 0, 1, 0, 1), SPOOL_STYLE_DEFAULT, selected);
+    panel(f, l.plan, "Plan", m->focus == FOCUS_PLAN);
+    spool_list_view(&m->plan, f, inside(l.plan), SPOOL_STYLE_DEFAULT, selected);
 
     snprintf(pct, sizeof pct, "Help %d%%", (int)(spool_viewport_percent(&m->help) * 100));
-    inner = panel(f, l.help, pct, m->focus == FOCUS_HELP);
-    spool_viewport_view(&m->help, f, spool_rect_pad(inner, 0, 1, 0, 1), SPOOL_STYLE_DEFAULT);
+    panel(f, l.help, pct, m->focus == FOCUS_HELP);
+    spool_viewport_view(&m->help, f, inside(l.help), SPOOL_STYLE_DEFAULT);
 
     /* Status line: spinner and progress while saving, a message otherwise. */
     dim.attrs = SPOOL_DIM;
@@ -184,7 +205,7 @@ int main(void) {
     m.help = spool_viewport_make(help_text);
     m.spinner = spool_spinner_make(TICK_SPINNER, SPOOL_SPINNER_DOTS);
     m.progress = -1;
-    snprintf(m.status, sizeof m.status, "Tab moves between fields. Enter saves. Esc quits.");
+    snprintf(m.status, sizeof m.status, "Tab or a click moves between fields. Enter saves. Esc quits.");
     focus(&m, FOCUS_NAME);
     return SPOOL_RUN(&m, update, view);
 }
