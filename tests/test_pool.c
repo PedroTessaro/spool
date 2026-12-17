@@ -266,24 +266,27 @@ TEST(test_workers_macro_zero) {
 }
 #endif
 
+/* Not a constant, so compilers don't flag the skipped tests as unreachable. */
+static volatile int zero_workers_build = SPOOL_WORKERS == 0;
+
 int main(void) {
     spool__mutex_init(&counter_lock);
 #ifdef TEST_ZERO_WORKERS
     RUN(test_workers_macro_zero);
     RUN(test_cancelled_outside);
-    spool__mutex_destroy(&counter_lock);
-    return TEST_EXIT();
 #endif
-    RUN(test_result_arrives);
-    RUN(test_runs_in_parallel);
-    RUN(test_sequence_order);
-    RUN(test_stop_waits_and_cancels);
-    RUN(test_cancelled_outside);
-    RUN(test_zero_workers_rejects);
-    RUN(test_leftover_results_freed);
-    RUN(test_quit_in_sequence_stops_it);
-    RUN(test_cancelled_from_other_thread);
-    RUN(test_mouse_in_sequence_comes_back);
+    if (!zero_workers_build) {
+        RUN(test_result_arrives);
+        RUN(test_runs_in_parallel);
+        RUN(test_sequence_order);
+        RUN(test_stop_waits_and_cancels);
+        RUN(test_cancelled_outside);
+        RUN(test_zero_workers_rejects);
+        RUN(test_leftover_results_freed);
+        RUN(test_quit_in_sequence_stops_it);
+        RUN(test_cancelled_from_other_thread);
+        RUN(test_mouse_in_sequence_comes_back);
+    }
     spool__mutex_destroy(&counter_lock);
     return TEST_EXIT();
 }

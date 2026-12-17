@@ -4009,8 +4009,10 @@ SPOOL__FN int spool__term_read(spool__term *t, char *buf, size_t cap, int timeou
                                   timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
     if (wait == WAIT_TIMEOUT || wait == WAIT_OBJECT_0 + 1) return 0; /* timeout or worker */
     if (wait != WAIT_OBJECT_0) return -1;
-    /* Each record can produce up to 8 bytes; never read more than fits. */
-    max = (DWORD)(cap / 8);
+    /* Never read more records than can fit: a key produces up to 8 bytes
+     * and a mouse report (spool__win_mouse_sgr) up to 32, so budget every
+     * record at 32. */
+    max = (DWORD)(cap / 32);
     if (max == 0) return 0;
     if (max > 32) max = 32;
     if (!ReadConsoleInputW(t->in, recs, max, &count)) return -1;
