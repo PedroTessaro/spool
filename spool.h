@@ -487,6 +487,8 @@ typedef struct {
     const char *placeholder; /* shown dimmed while the field is empty; may be NULL */
     uint32_t mask;           /* 0 shows the text; otherwise every character is drawn as this one */
     int focused;             /* unfocused fields ignore keys and hide the cursor */
+    int width;               /* columns on screen (spool_input_set_width); 0 = not known yet */
+    int scroll;              /* first text column shown; kept up to date for you */
 } spool_input;
 
 /* Wraps buf, keeping the text already in it (cut at cap - 1 bytes if it is
@@ -498,6 +500,11 @@ void spool_input_set(spool_input *in, const char *text);
 
 /* Returns 1 if msg changed the field, 0 if it was not for the field. */
 int spool_input_update(spool_input *in, spool_msg msg);
+
+/* Tells the field how many columns it gets on screen, so long text scrolls
+ * only as far as the cursor needs. Without it the field keeps the cursor on
+ * its last column. spool_input_mouse sets it too. */
+void spool_input_set_width(spool_input *in, int width);
 
 /* Draws the field on the first row of r. When the text is wider than r it
  * scrolls so the cursor stays visible. The cursor is a cell in reverse
@@ -1811,6 +1818,8 @@ spool_input spool_input_make(char *buf, size_t cap) {
     return in;
 }
 
+static void spool__input_rescroll(spool_input *in);
+
 void spool_input_set(spool_input *in, const char *text) {
     size_t n;
     if (in->cap == 0) return;
@@ -1818,6 +1827,7 @@ void spool_input_set(spool_input *in, const char *text) {
     memmove(in->buf, text, n);
     in->buf[n] = '\0';
     in->len = in->cursor = n;
+    spool__input_rescroll(in);
 }
 
 /* Removes bytes [a, b) and keeps the cursor on the same text. */
@@ -1849,7 +1859,7 @@ static int spool__input_move(spool_input *in, size_t to) {
     return 1;
 }
 
-int spool_input_update(spool_input *in, spool_msg msg) {
+static int spool__input_keys(spool_input *in, spool_msg msg) {
     uint32_t code = msg.key.code;
     if (!in->focused || msg.type != SPOOL_MSG_KEY || in->cap == 0 || !in->buf) return 0;
     if (msg.key.mods & SPOOL_MOD_ALT) return 0;
@@ -1898,19 +1908,25 @@ static int spool__input_cell_w(const spool_input *in, size_t len, size_t i, int 
     return in->mask ? mask_w : spool__cluster_width(in->buf, len, i);
 }
 
-/* The text column shown at the left edge of a w-wide field: just enough
- * scrolling that the cursor ends on the last visible column, and never in
- * the middle of a wide character. */
+/* The text column shown at the left edge of a w-wide field. It starts from
+ * the remembered scroll and moves only as much as needed: back if the text
+ * got shorter than the field, then just enough to show the whole cursor
+ * cell (both columns of a wide character). Never in the middle of a wide
+ * character. */
 static int spool__input_base(const spool_input *in, size_t len, size_t cursor, int w, int mask_w) {
     size_t i;
-    int cursor_col = 0, cursor_w = 1, start, col = 0;
-    for (i = 0; i < cursor; i = spool__cluster_end(in->buf, len, i))
-        cursor_col += spool__input_cell_w(in, len, i, mask_w);
+    long long cursor_col = 0, cursor_w = 1, total = 0, start;
+    int col = 0;
+    for (i = 0; i < len; i = spool__cluster_end(in->buf, len, i)) {
+        if (i < cursor) cursor_col += spool__input_cell_w(in, len, i, mask_w);
+        total += spool__input_cell_w(in, len, i, mask_w);
+    }
     if (cursor < len) cursor_w = spool__input_cell_w(in, len, cursor, mask_w);
     if (cursor_w < 1) cursor_w = 1;
-    /* The whole cursor cell must fit: a wide character under the cursor
-     * needs both of its columns on screen. */
-    start = cursor_col + cursor_w - w;
+    start = in->scroll < 0 ? 0 : in->scroll;
+    if (start > total + 1 - w) start = total + 1 - w; /* +1: the cursor cell at the end */
+    if (start > cursor_col) start = cursor_col;
+    if (cursor_col + cursor_w - start > w) start = cursor_col + cursor_w - w;
     if (start < 0) start = 0;
     for (i = 0; i < len; i = spool__cluster_end(in->buf, len, i)) {
         if (col >= start) return col;
@@ -1926,7 +1942,7 @@ static int spool__input_mask_w(const spool_input *in) {
 
 int spool_input_mouse(spool_input *in, spool_rect r, spool_msg msg) {
     size_t len, cursor, i;
-    int mask_w, col, target;
+    int mask_w, col, target, shown;
     if (msg.type != SPOOL_MSG_MOUSE || msg.mouse.button != SPOOL_MOUSE_LEFT ||
         msg.mouse.action != SPOOL_MOUSE_PRESS)
         return 0;
@@ -1936,14 +1952,38 @@ int spool_input_mouse(spool_input *in, spool_rect r, spool_msg msg) {
     in->len = len;
     mask_w = spool__input_mask_w(in);
     col = 0;
-    target = spool__input_base(in, len, cursor, r.w, mask_w) + (msg.mouse.x - r.x);
+    shown = spool__input_base(in, len, cursor, r.w, mask_w); /* what is on screen now */
+    target = shown + (msg.mouse.x - r.x);
     for (i = 0; i < len; i = spool__cluster_end(in->buf, len, i)) {
         int w = spool__input_cell_w(in, len, i, mask_w);
         if (target < col + (w > 0 ? w : 1)) break;
         col += w;
     }
     in->cursor = i;
+    /* Keep the window where it was: the click was on visible text, so the
+     * new cursor needs no scrolling and the text stays under the pointer. */
+    in->width = r.w;
+    in->scroll = shown;
     return 1;
+}
+
+/* Recomputes the scroll after the text or the cursor moved. */
+static void spool__input_rescroll(spool_input *in) {
+    size_t len, cursor;
+    if (in->width <= 0) return;
+    spool__input_sane(in, &len, &cursor);
+    in->scroll = spool__input_base(in, len, cursor, in->width, spool__input_mask_w(in));
+}
+
+void spool_input_set_width(spool_input *in, int width) {
+    in->width = width < 0 ? 0 : width;
+    spool__input_rescroll(in);
+}
+
+int spool_input_update(spool_input *in, spool_msg msg) {
+    int changed = spool__input_keys(in, msg);
+    if (changed) spool__input_rescroll(in);
+    return changed;
 }
 
 void spool_input_view(const spool_input *in, spool_frame *f, spool_rect r, spool_style s) {

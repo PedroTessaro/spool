@@ -184,7 +184,7 @@ static void view(const Model *m, spool_frame *f) {
 }
 ```
 
-None of them allocate. The input edits a buffer you pass in (`spool_input_make(m->name, sizeof m->name)`) and only takes keys while `focused` is set; the list and viewport point at strings you own. `spool_progress(f, r, 0.42, filled, empty, SPOOL_PROGRESS_PERCENT)` is a plain drawing call with no state. `examples/form.c` uses all of them together.
+None of them allocate. The input edits a buffer you pass in (`spool_input_make(m->name, sizeof m->name)`) and only takes keys while `focused` is set; the list and viewport point at strings you own. Tell each one its size when the layout changes (`spool_input_set_width`, `spool_list_set_height`, `spool_viewport_set_size`) so scrolling behaves. `spool_progress(f, r, 0.42, filled, empty, SPOOL_PROGRESS_PERCENT)` is a plain drawing call with no state. `examples/form.c` uses all of them together.
 
 ### Mouse
 

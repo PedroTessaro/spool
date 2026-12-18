@@ -312,6 +312,55 @@ TEST(test_mouse_input_ignored) {
     CHECK_EQ_INT(empty.cursor, 0);
 }
 
+/* Draws the field 10 wide and returns what it shows. */
+static const char *shown(const spool_input *in, int w) {
+    spool_frame *f = screen(w, 1);
+    spool_input_view(in, f, rect(0, 0, w, 1), SPOOL_STYLE_DEFAULT);
+    return line(f, 0);
+}
+
+TEST(test_click_does_not_scroll) {
+    char b[32];
+    spool_input in = focused(b, sizeof b, "abcdefghijklmnopqrstuvwxyz");
+    spool_rect r = rect(0, 0, 10, 1);
+    CHECK_EQ_STR(shown(&in, 10), "rstuvwxyz");
+    CHECK_EQ_INT(spool_input_mouse(&in, r, click(0, 0)), 1);
+    CHECK_EQ_INT(in.cursor, 17); /* 'r' */
+    CHECK_EQ_STR(shown(&in, 10), "rstuvwxyz"); /* the text stays under the pointer */
+    spool_input_mouse(&in, r, click(0, 0));
+    CHECK_EQ_INT(in.cursor, 17); /* same spot, same character */
+    spool_input_mouse(&in, r, click(4, 0));
+    CHECK_EQ_INT(in.cursor, 21);
+    CHECK_EQ_STR(shown(&in, 10), "rstuvwxyz");
+}
+
+TEST(test_keys_scroll_only_as_needed) {
+    char b[32];
+    spool_input in = focused(b, sizeof b, "abcdefghijklmnopqrstuvwxyz");
+    spool_input_set_width(&in, 10);
+    spool_input_mouse(&in, rect(0, 0, 10, 1), click(0, 0)); /* cursor on 'r' */
+    spool_input_update(&in, k(SPOOL_KEY_LEFT));
+    CHECK_EQ_STR(shown(&in, 10), "qrstuvwxyz"); /* one step, not a jump */
+    spool_input_update(&in, k(SPOOL_KEY_RIGHT));
+    spool_input_update(&in, k(SPOOL_KEY_RIGHT));
+    CHECK_EQ_STR(shown(&in, 10), "qrstuvwxyz"); /* still visible: no scroll */
+    spool_input_update(&in, k(SPOOL_KEY_END));
+    CHECK_EQ_STR(shown(&in, 10), "rstuvwxyz");
+    spool_input_update(&in, k(SPOOL_KEY_HOME));
+    CHECK_EQ_STR(shown(&in, 10), "abcdefghij");
+}
+
+TEST(test_scroll_pulls_back_when_text_shrinks) {
+    char b[32];
+    spool_input in = focused(b, sizeof b, "abcdefghijklmnopqrstuvwxyz");
+    spool_input_set_width(&in, 10);
+    spool_input_update(&in, k(SPOOL_KEY_END));
+    spool_input_update(&in, ctrl('u')); /* erase everything before the cursor */
+    CHECK_EQ_INT(in.len, 0);
+    spool_input_set(&in, "abc");
+    CHECK_EQ_STR(shown(&in, 10), "abc");
+}
+
 int main(void) {
     RUN(test_make_keeps_text);
     RUN(test_make_terminates);
@@ -338,5 +387,8 @@ int main(void) {
     RUN(test_mouse_click_scrolled);
     RUN(test_mouse_click_wide);
     RUN(test_mouse_input_ignored);
+    RUN(test_click_does_not_scroll);
+    RUN(test_keys_scroll_only_as_needed);
+    RUN(test_scroll_pulls_back_when_text_shrinks);
     return TEST_EXIT();
 }

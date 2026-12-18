@@ -109,6 +109,8 @@ static spool_cmd update(Model *m, spool_msg msg) {
         m->width = msg.size.width;
         m->height = msg.size.height;
         l = layout(m->width, m->height);
+        spool_input_set_width(&m->name_in, inside(l.name).w);
+        spool_input_set_width(&m->password_in, inside(l.password).w);
         spool_list_set_height(&m->plan, inside(l.plan).h);
         spool_viewport_set_size(&m->help, inside(l.help).w, inside(l.help).h);
         return SPOOL_NONE;
