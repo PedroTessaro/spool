@@ -3,8 +3,8 @@
  * Space starts/pauses, r resets, q quits.
  *
  * spool_tick fires once, so the program re-arms it on every tick. Pausing
- * just stops re-arming. One subtlety: a tick scheduled before a pause may
- * still arrive after a quick resume, which would start a second chain of
+ * just stops re-arming. A tick scheduled before a pause may still arrive
+ * after a quick resume, though, and that would start a second chain of
  * ticks. Each run therefore gets a "generation" number, passed as the tick's
  * kind, and ticks from an older generation are ignored. */
 #define SPOOL_IMPLEMENTATION

@@ -1,4 +1,4 @@
-/* Compiles spool.h as C++ to keep the extern "C" promise honest. */
+/* Compiles spool.h as C++: the header claims to work there too. */
 #define SPOOL_IMPLEMENTATION
 #include "../spool.h"
 struct Model { int count; };

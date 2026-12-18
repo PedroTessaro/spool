@@ -2521,8 +2521,9 @@ static size_t spool__parse_x10_mouse(const unsigned char *b, size_t len, int fin
  * the SGR sequence a terminal would have sent for one record, so the same
  * parser handles both. x, y: 0-based, relative to the visible window.
  * buttons, flags, ctrl: the record's dwButtonState, dwEventFlags and
- * dwControlKeyState. *held tracks the buttons down so far. Returns the
- * number of bytes written to out (at least 32 bytes), 0 if nothing to say. */
+ * dwControlKeyState. *held tracks the buttons down so far. out needs room
+ * for 32 bytes. Returns how many were written, 0 if there is nothing to
+ * report. */
 SPOOL__FN size_t spool__win_mouse_sgr(int x, int y, unsigned long buttons, unsigned long flags,
                                       unsigned long ctrl, unsigned *held, int mode, char *out) {
     /* Windows button bits: 1 left, 2 right, 4 middle -> xterm 0, 2, 1. */
@@ -3222,7 +3223,7 @@ SPOOL__FN void spool__pool_free(spool__pool *p) {
 /*  Engine: the Elm loop, independent of any terminal                       */
 /* ======================================================================== */
 
-/* The engine is the heart of spool:
+/* The engine runs the loop:
  *
  *     message queue -> update(model, msg) -> command -> (more messages)
  *                                     \-> view(model, frame) when changed

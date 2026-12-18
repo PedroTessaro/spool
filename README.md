@@ -1,8 +1,27 @@
 # spool
 
-A single-header C99 library for writing terminal UIs on Linux, macOS and Windows 10+. The design follows the Elm architecture, like Go's [Bubble Tea](https://github.com/charmbracelet/bubbletea).
+A single-header C99 library for writing terminal UIs on Linux, macOS and Windows 10+, following the Elm architecture like Go's [Bubble Tea](https://github.com/charmbracelet/bubbletea).
 
-A program is a model, an `update` function that reacts to messages, and a `view` function that draws the model. spool takes care of the terminal, the event loop and redrawing the screen.
+<p align="center">
+  <img src="assets/demo.gif" alt="A release dashboard built with spool: four services deploy side by side while the log, the spinners and the progress bars update" width="900">
+</p>
+
+<p align="center"><sub><code>examples/demo.c</code>, about 300 lines. Every step runs on a worker thread while the screen keeps going.</sub></p>
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Examples](#examples)
+- [Features](#features)
+- [Coming from Bubble Tea](#coming-from-bubble-tea)
+- [Concepts](#concepts): [messages](#messages), [commands](#commands), [drawing](#drawing), [layout](#layout), [components](#components), [mouse](#mouse)
+- [Testing your program](#testing-your-program)
+- [Building the examples and tests](#building-the-examples-and-tests)
+- [Notes](#notes)
+
+## Quick start
+
+A program is a model, an `update` function that reacts to messages, and a `view` function that draws the model. spool takes care of the terminal, the event loop and redrawing the screen. Copy `spool.h` next to your code and write:
 
 ```c
 #define SPOOL_IMPLEMENTATION
@@ -36,7 +55,34 @@ int main(void) {
 cc -std=c99 counter.c -o counter -pthread && ./counter
 ```
 
+<img src="assets/counter.gif" alt="The counter program going up and down" width="460">
+
 On macOS and Windows `-pthread` is optional. On Linux it is needed because commands run on threads (or define `SPOOL_NO_THREADS`, see below).
+
+## Examples
+
+All of them are in [`examples/`](examples) and build with the rest of the project (see [below](#building-the-examples-and-tests)).
+
+<table>
+<tr>
+<td width="50%"><img src="assets/form.gif" alt="A sign-up form with text fields, a plan list, a scrolling help panel and a save job"></td>
+<td width="50%"><img src="assets/layout.gif" alt="A layout with a header, a sidebar, a content panel, changing alignment and borders, and a help window on top"></td>
+</tr>
+<tr>
+<td><a href="examples/form.c"><code>form.c</code></a>: every component on one screen. Text fields (one masked), a list, a scrolling panel, and a pretend save with a spinner. Works with the mouse too.</td>
+<td><a href="examples/layout.c"><code>layout.c</code></a>: a screen built by cutting rectangles, with borders, wrapped text in three alignments and a window drawn on top.</td>
+</tr>
+<tr>
+<td><img src="assets/jobs.gif" alt="Four background jobs, first all at once and then one after another"></td>
+<td><img src="assets/showcase.gif" alt="Colors, text attributes, wide characters and a clipped sub-frame"></td>
+</tr>
+<tr>
+<td><a href="examples/jobs.c"><code>jobs.c</code></a>: slow work on background threads, all at once with <code>spool_batch</code> or in order with <code>spool_sequence</code>.</td>
+<td><a href="examples/showcase.c"><code>showcase.c</code></a>: colors, attributes, wide characters and clipping. Press keys to see what spool reads.</td>
+</tr>
+</table>
+
+`stopwatch.c` shows timers, and `demo.c` is the dashboard at the top of this page.
 
 ## Features
 
@@ -53,6 +99,21 @@ On macOS and Windows `-pthread` is optional. On Linux it is needed because comma
 - The terminal is restored on normal exit, on `SIGTERM`/`SIGINT`, on crashes (best effort), after suspend/resume, and when a Windows console is closed.
 - A headless backend runs a program in memory, so `update` and `view` can be unit tested without a terminal.
 - The header also compiles as C++.
+
+## Coming from Bubble Tea
+
+The shape of a program is the same: a model, `update` returning a command, `view` drawing the model. Most names map directly.
+
+| Bubble Tea | spool |
+|---|---|
+| `tea.Model` with `Init`, `Update`, `View` | your own struct, plus `update` and `view` functions (`SPOOL_MSG_INIT` plays the part of `Init`) |
+| `tea.Msg`, `tea.KeyMsg`, `tea.WindowSizeMsg` | `spool_msg` with `SPOOL_MSG_KEY`, `SPOOL_MSG_RESIZE`, ... |
+| `tea.Cmd` | `spool_cmd`, usually `spool_cmd_fn(fn, data, free_fn)` |
+| `tea.Batch`, `tea.Sequence`, `tea.Tick`, `tea.Quit` | `spool_batch`, `spool_sequence`, `spool_tick`, `spool_quit` |
+| Bubbles: `textinput`, `list`, `viewport`, `spinner`, `progress` | built in, much smaller: `spool_input`, `spool_list`, `spool_viewport`, `spool_spinner`, `spool_progress` |
+| Lip Gloss borders, padding and joins | `spool_box`, `spool_rect_pad` and the `spool_cut_*` functions |
+
+The differences come from C. A view draws into a grid of cells instead of building a string, and spool compares that grid with the previous one to decide what to write. Commands run on a fixed pool of threads rather than goroutines, so a command can't touch the model; it gets its own `data` and hands results back as a message, and spool frees what it was given. Drawing a frame allocates nothing once the buffers have grown to the screen size, and components never own your text. In exchange spool has a much smaller toolbox than Charm's libraries: no styling language, no list filtering, no markdown.
 
 ## Concepts
 
@@ -230,7 +291,7 @@ spool_headless_free(h);
 cmake -S . -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
-./build/counter     # also: stopwatch, showcase, layout, form, jobs
+./build/demo        # also: counter, stopwatch, showcase, layout, form, jobs
 ```
 
 On GCC and Clang the tests are built with AddressSanitizer and UndefinedBehaviorSanitizer. CI runs on Linux, macOS and Windows.
