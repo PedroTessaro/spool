@@ -94,7 +94,7 @@ target_link_libraries(test_cpp PRIVATE Threads::Threads)
 add_test(NAME test_cpp COMMAND test_cpp)
 
 if(SPOOL_BUILD_EXAMPLES)
-    foreach(example counter stopwatch showcase layout form jobs)
+    foreach(example counter stopwatch showcase layout form jobs demo)
         add_executable(${example} examples/${example}.c)
         target_compile_options(${example} PRIVATE ${SPOOL_WARNINGS})
         target_link_libraries(${example} PRIVATE Threads::Threads)

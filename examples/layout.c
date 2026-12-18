@@ -119,8 +119,10 @@ static void view(const Model *m, spool_frame *f) {
     spool_style bar = SPOOL_STYLE_DEFAULT;
     char info[96];
 
-    bar.bg = SPOOL_INDEX(4);
-    bar.fg = SPOOL_WHITE;
+    /* Exact colors, so the bar reads the same whatever the terminal's
+     * palette makes of "blue" and "white". */
+    bar.bg = SPOOL_RGB(40, 70, 140);
+    bar.fg = SPOOL_RGB(235, 240, 250);
     bar.attrs = SPOOL_BOLD;
     spool_fill(f, header, bar);
     spool_text(f, header, bar, SPOOL_ALIGN_CENTER, "spool layout demo");
